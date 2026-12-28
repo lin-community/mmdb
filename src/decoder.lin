@@ -1,5 +1,6 @@
 //! MaxMind DB (`.mmdb`) data section decoder with pointer cycle detection and depth limiting.
 
+import core.bits
 import core.mem
 
 /// Maximum permitted nesting/pointer indirection depth when decoding MMDB data values.
@@ -95,8 +96,28 @@ fun ReadU8Checked(data: Slice[U8], offset: I64) -> U8 ! MmdbError {
 }
 
 fun ReadUintBE(data: Slice[U8], offset: I64, size: I64) -> U64 ! MmdbError {
-	if size < 0 || offset < 0 || size > data.Len() - offset {
+	if size < 0 || offset < 0 || offset > data.Len() || size > data.Len() - offset {
 		return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: truncated integer value"))
+	}
+	if size == 8 {
+		// SAFETY: `offset <= data.Len() && data.Len() - offset >= 8` guarantees 8 valid bytes.
+		let raw = fixed (data) {
+			unsafe {
+				let p = data.AsPtr() as *U8
+				mem.ReadUnaligned[U64]((p + offset) as *U64)
+			}
+		}
+		return .Ok(bits.SwapBytes64(raw))
+	}
+	if size == 4 {
+		// SAFETY: `offset <= data.Len() && data.Len() - offset >= 4` guarantees 4 valid bytes.
+		let raw = fixed (data) {
+			unsafe {
+				let p = data.AsPtr() as *U8
+				mem.ReadUnaligned[U32]((p + offset) as *U32)
+			}
+		}
+		return .Ok(bits.SwapBytes32(raw) as U64)
 	}
 	var out: U64 = 0u64
 	var i: I64 = 0
@@ -108,22 +129,19 @@ fun ReadUintBE(data: Slice[U8], offset: I64, size: I64) -> U64 ! MmdbError {
 }
 
 fun CopyBytesChecked(data: Slice[U8], offset: I64, size: I64) -> List[U8] ! MmdbError {
-	if size < 0 || offset < 0 || size > data.Len() - offset {
+	if size < 0 || offset < 0 || offset > data.Len() || size > data.Len() - offset {
 		return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: truncated byte slice"))
 	}
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < size {
-		out.Push(data[offset + i])
-		i += 1
+	let out = List[U8].WithCapacity(size)
+	if size > 0 {
+		out.AppendSlice(data[offset..offset + size])
 	}
 	.Ok(out)
 }
 
-fun HasOffset(visited: List[I64], target: I64) -> Bool {
+fun HasOffsetArr(visited: Array[I64, 33], len: I64, target: I64) -> Bool {
 	var i: I64 = 0
-	let n = visited.Len()
-	for i < n {
+	for i < len {
 		if visited[i] == target {
 			return true
 		}
@@ -190,19 +208,26 @@ fun ReadPointerTarget(data: Slice[U8], offset: I64, ctrlByte: U8) -> OffsetValue
 	.Ok(OffsetValue{ value: target; nextOffset: offset + 4 })
 }
 
-fun DecodeInner(data: Slice[U8], startOffset: I64, depth: I64, var visited: List[I64]) -> DecodeResult ! MmdbError {
-	if depth > MAX_DECODE_DEPTH {
+fun DecodeInner(
+	data: Slice[U8],
+	startOffset: I64,
+	depth: I64,
+	var visited: Array[I64, 33],
+	var visitedLen: I64,
+) -> DecodeResult ! MmdbError {
+	if depth > MAX_DECODE_DEPTH || visitedLen >= 33 {
 		return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
 	}
 	if startOffset < 0 || startOffset >= data.Len() {
 		return .Err(MmdbError.At(.OutOfBounds, startOffset, "mmdb: decode offset out of bounds"))
 	}
-	if HasOffset(visited, startOffset) {
+	if HasOffsetArr(visited, visitedLen, startOffset) {
 		return .Err(MmdbError.At(.PointerCycle, startOffset, "mmdb: pointer cycle detected"))
 	}
-	visited.Push(startOffset)
+	visited[visitedLen] = startOffset
+	visitedLen += 1
 	defer {
-		_ = visited.Pop()
+		visitedLen -= 1
 	}
 
 	var offset = startOffset
@@ -217,7 +242,7 @@ fun DecodeInner(data: Slice[U8], startOffset: I64, depth: I64, var visited: List
 		if target < 0 || target >= data.Len() {
 			return .Err(MmdbError.At(.OutOfBounds, target, "mmdb: pointer target out of bounds"))
 		}
-		let res = try DecodeInner(data, target, depth + 1, var visited)
+		let res = try DecodeInner(data, target, depth + 1, var visited, var visitedLen)
 		return .Ok(DecodeResult{ value: res.value; nextOffset: afterPtr })
 	}
 
@@ -244,13 +269,13 @@ fun DecodeInner(data: Slice[U8], startOffset: I64, depth: I64, var visited: List
 		let out: Map[String, MmdbValue] = [:]
 		var i: I64 = 0
 		for i < size {
-			let keyRes = try DecodeInner(data, offset, depth + 1, var visited)
+			let keyRes = try DecodeInner(data, offset, depth + 1, var visited, var visitedLen)
 			offset = keyRes.nextOffset
 			let keyStr = match keyRes.value {
 				.Utf8(s) => s
 				_ => return .Err(MmdbError.At(.InvalidDataType, offset, "mmdb: map key must be utf8 string"))
 			}
-			let valRes = try DecodeInner(data, offset, depth + 1, var visited)
+			let valRes = try DecodeInner(data, offset, depth + 1, var visited, var visitedLen)
 			offset = valRes.nextOffset
 			out.Set(keyStr, valRes.value)
 			i += 1
@@ -270,7 +295,7 @@ fun DecodeInner(data: Slice[U8], startOffset: I64, depth: I64, var visited: List
 		let out: List[MmdbValue] = []
 		var i: I64 = 0
 		for i < size {
-			let elemRes = try DecodeInner(data, offset, depth + 1, var visited)
+			let elemRes = try DecodeInner(data, offset, depth + 1, var visited, var visitedLen)
 			offset = elemRes.nextOffset
 			out.Push(elemRes.value)
 			i += 1
@@ -382,6 +407,7 @@ fun DecodeInner(data: Slice[U8], startOffset: I64, depth: I64, var visited: List
 ///
 /// Enforces pointer cycle detection and a maximum nesting/pointer depth of `MAX_DECODE_DEPTH` (32).
 pub fun DecodeValue(data: Slice[U8], offset: I64) -> DecodeResult ! MmdbError {
-	var visited: List[I64] = []
-	DecodeInner(data, offset, 0, var visited)
+	var visited = Array[I64, 33].Zero()
+	var visitedLen: I64 = 0
+	DecodeInner(data, offset, 0, var visited, var visitedLen)
 }

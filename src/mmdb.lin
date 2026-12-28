@@ -13,12 +13,10 @@ pub struct Reader {
 }
 
 fun CopySliceToList(data: Slice[U8]) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = 0
 	let n = data.Len()
-	for i < n {
-		out.Push(data[i])
-		i += 1
+	let out = List[U8].WithCapacity(n)
+	if n > 0 {
+		out.AppendSlice(data)
 	}
 	out
 }
@@ -65,68 +63,81 @@ def Reader {
 		self.metadata
 	}
 
-	fun ReadRecord(self, node: I64, bit: I64) -> I64 ! MmdbError {
-		let base = node * self.nodeByteSize
-		if base < 0 || base + self.nodeByteSize > self.treeSize {
-			return .Err(MmdbError.At(.OutOfBounds, base, "mmdb: tree node out of bounds"))
-		}
-		let rs = self.metadata.recordSize
-		if rs == 24u16 {
-			let off = if bit == 0 { base } else { base + 3 }
-			let r = ((self.buf[off] as I64) << 16) | ((self.buf[off + 1] as I64) << 8) | (self.buf[off + 2] as I64)
-			return .Ok(r)
-		}
-		if rs == 28u16 {
-			let middle = self.buf[base + 3] as I64
-			if bit == 0 {
-				let r = (((middle >> 4) & 0x0F) << 24) | ((self.buf[base] as I64) << 16) |
-					((self.buf[base + 1] as I64) << 8) | (self.buf[base + 2] as I64)
-				return .Ok(r)
-			}
-			let r = ((middle & 0x0F) << 24) | ((self.buf[base + 4] as I64) << 16) |
-				((self.buf[base + 5] as I64) << 8) | (self.buf[base + 6] as I64)
-			return .Ok(r)
-		}
-		if rs == 32u16 {
-			let off = if bit == 0 { base } else { base + 4 }
-			let r = ((self.buf[off] as I64) << 24) | ((self.buf[off + 1] as I64) << 16) |
-				((self.buf[off + 2] as I64) << 8) | (self.buf[off + 3] as I64)
-			return .Ok(r)
-		}
-		.Err(MmdbError.New(.InvalidRecordSize, "mmdb: unsupported record size ${rs}"))
-	}
-
 	fun LookupExact(self, ipBytes: Slice[U8]) -> ?MmdbValue ! MmdbError {
 		let nodeCount = self.metadata.nodeCount as I64
 		if nodeCount == 0 {
 			return .Ok(.None)
 		}
-		var node: I64 = 0
+		let rs = self.metadata.recordSize
+		if rs != 24u16 && rs != 28u16 && rs != 32u16 {
+			return .Err(MmdbError.New(.InvalidRecordSize, "mmdb: unsupported record size ${rs}"))
+		}
+		let nodeByteSize = self.nodeByteSize
+		let treeSize = self.treeSize
 		let byteLen = ipBytes.Len()
-		var bi: I64 = 0
-		for bi < byteLen {
-			let cur = ipBytes[bi]
-			var shift: I64 = 7
-			for shift >= 0 {
-				let bit = ((cur >> (shift as U8)) & 1u8) as I64
-				let rec = try self.ReadRecord(node, bit)
-				if rec < nodeCount {
-					node = rec
-				} else if rec == nodeCount {
-					return .Ok(.None)
-				} else {
-					let dataOffset = rec - nodeCount - DATA_SECTION_SEPARATOR_SIZE
-					let dataLen = self.dataSectionEnd - self.dataSectionStart
-					if dataOffset < 0 || dataOffset >= dataLen {
-						return .Err(MmdbError.At(.OutOfBounds, dataOffset, "mmdb: record points outside data section"))
+		var node: I64 = 0
+		var foundRec: I64 = -1
+		// SAFETY: `node` is checked `0 <= node < nodeCount` and `treeSize == nodeCount * nodeByteSize <= buf.Len()`
+		// was verified in `FromBytes` without overflow, so every record read stays strictly inside `[0, treeSize)`.
+		let buf = self.buf
+		fixed (buf) {
+			unsafe {
+				let p = buf.AsPtr() as *U8
+				var bi: I64 = 0
+				for bi < byteLen {
+					let cur = ipBytes[bi]
+					var shift: I64 = 7
+					for shift >= 0 {
+						if node < 0 || node >= nodeCount {
+							return .Err(MmdbError.At(.OutOfBounds, node * nodeByteSize, "mmdb: tree node out of bounds"))
+						}
+						let base = node * nodeByteSize
+						if treeSize - base < nodeByteSize {
+							return .Err(MmdbError.At(.OutOfBounds, base, "mmdb: tree node out of bounds"))
+						}
+						let bit = ((cur >> (shift as U8)) & 1u8) as I64
+						var rec: I64 = 0
+						if rs == 24u16 {
+							let off = if bit == 0 { base } else { base + 3 }
+							rec = ((p[off] as I64) << 16) | ((p[off + 1] as I64) << 8) | (p[off + 2] as I64)
+						} else if rs == 28u16 {
+							let middle = p[base + 3] as I64
+							if bit == 0 {
+								rec = (((middle >> 4) & 0x0F) << 24) | ((p[base] as I64) << 16) |
+									((p[base + 1] as I64) << 8) | (p[base + 2] as I64)
+							} else {
+								rec = ((middle & 0x0F) << 24) | ((p[base + 4] as I64) << 16) |
+									((p[base + 5] as I64) << 8) | (p[base + 6] as I64)
+							}
+						} else {
+							let off = if bit == 0 { base } else { base + 4 }
+							rec = ((p[off] as I64) << 24) | ((p[off + 1] as I64) << 16) |
+								((p[off + 2] as I64) << 8) | (p[off + 3] as I64)
+						}
+						if rec < nodeCount {
+							node = rec
+						} else if rec == nodeCount {
+							return .Ok(.None)
+						} else {
+							foundRec = rec
+							bi = byteLen
+							break
+						}
+						shift -= 1
 					}
-					let dataSlice = self.buf.AsSlice()[self.dataSectionStart..self.dataSectionEnd]
-					let decoded = try DecodeValue(dataSlice, dataOffset)
-					return .Ok(.Some(decoded.value))
+					bi += 1
 				}
-				shift -= 1
 			}
-			bi += 1
+		}
+		if foundRec >= 0 {
+			let dataOffset = foundRec - nodeCount - DATA_SECTION_SEPARATOR_SIZE
+			let dataLen = self.dataSectionEnd - self.dataSectionStart
+			if dataOffset < 0 || dataOffset >= dataLen {
+				return .Err(MmdbError.At(.OutOfBounds, dataOffset, "mmdb: record points outside data section"))
+			}
+			let dataSlice = self.buf.AsSlice()[self.dataSectionStart..self.dataSectionEnd]
+			let decoded = try DecodeValue(dataSlice, dataOffset)
+			return .Ok(.Some(decoded.value))
 		}
 		.Err(MmdbError.New(.CorruptTree, "mmdb: search tree exhausted without reaching a record"))
 	}
