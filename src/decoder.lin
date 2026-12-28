@@ -241,7 +241,7 @@ fun DecodeInner(data: Slice[U8], startOffset: I64, depth: I64, var visited: List
 		if size < 0 || size > remaining / 2 {
 			return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: map size exceeds remaining bytes"))
 		}
-		var out: Map[String, MmdbValue] = [:]
+		let out: Map[String, MmdbValue] = [:]
 		var i: I64 = 0
 		for i < size {
 			let keyRes = try DecodeInner(data, offset, depth + 1, var visited)

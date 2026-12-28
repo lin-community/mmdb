@@ -21,7 +21,7 @@ fun BenchLookupRaw24Bit(b: ^testing.Bench) {
 		.Err(_) => return
 	}
 	let ip = V4(1u8, 1u8, 1u8, 1u8)
-	b.Iter(() => { b.Keep(reader.LookupRaw(ip.AsSlice())) })
+	b.Iter { => b.Keep(reader.LookupRaw(ip.AsSlice())) }
 }
 
 @Bench
@@ -31,5 +31,5 @@ fun BenchLookupIsoCode32Bit(b: ^testing.Bench) {
 		.Ok(r) => r
 		.Err(_) => return
 	}
-	b.Iter(() => { b.Keep(reader.LookupIsoCode("223.5.5.5")) })
+	b.Iter { => b.Keep(reader.LookupIsoCode("223.5.5.5")) }
 }

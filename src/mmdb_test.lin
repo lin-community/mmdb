@@ -434,7 +434,7 @@ fun TestIpv4InIpv6TreeMappedAndCompat(t: ^testing.Test) {
 	AddPrefix(var b, V4Compat(2u8, 2u8, 2u8, 0u8).AsSlice(), 120, de)
 	// 2001:4860::/32 -> FR (native IPv6)
 	let v6fr: List[U8] = [
-		0x20u8, 0x01u8, 0x48u8, 0x60u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+		0x20u8, 0x01u8, 0x48u8, 0x60u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 	]
 	AddPrefix(var b, v6fr.AsSlice(), 32, fr)
 
@@ -728,7 +728,7 @@ fun TestTruncatedAndMalformedBuffers(t: ^testing.Test) {
 		.Ok(_) => t.Fail("expected InvalidIp for 3-byte slice")
 	}
 	let v6Bytes: List[U8] = [
-		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8,
 	]
 	match reader.LookupRaw(v6Bytes.AsSlice()) {
 		.Err(e) => t.Equal(e.kind, .InvalidIp)

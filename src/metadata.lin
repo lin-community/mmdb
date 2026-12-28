@@ -183,7 +183,7 @@ pub fun ParseMetadata(data: Slice[U8], markerOffset: I64) -> MmdbMetadata ! Mmdb
 		}
 	}
 
-	var description: Map[String, String] = [:]
+	let description: Map[String, String] = [:]
 	if let .Some(descVal) = m.Get("description") {
 		let descMap = match descVal.AsMap() {
 			.Some(dm) => dm
