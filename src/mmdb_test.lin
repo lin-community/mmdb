@@ -2,6 +2,7 @@
 
 import core.mem
 import std.fs
+import std.os
 import std.testing
 
 // ---------------------------------------------------------------------------
@@ -756,7 +757,13 @@ fun TestOpenFromFile(t: ^testing.Test) {
 	AddPrefix(var b, V4(51u8, 10u8, 0u8, 0u8).AsSlice(), 16, gb)
 	let raw = BuildFixed(b)
 
-	let tmpPath = "/tmp/lin-mmdb-synthetic-test.mmdb"
+	let tmpDir = os.TempDir()
+	let sep = if tmpDir.EndsWith("/") || tmpDir.EndsWith("\\") {
+		""
+	} else {
+		"/"
+	}
+	let tmpPath = tmpDir + sep + "lin-mmdb-synthetic-test.mmdb"
 	match fs.WriteBytes(tmpPath, raw.AsSlice()) {
 		.Ok(_) => .()
 		.Err(e) => {
@@ -777,7 +784,7 @@ fun TestOpenFromFile(t: ^testing.Test) {
 	}
 	t.Equal(reader.LookupIsoCode("51.10.20.30"), .Ok(.Some("GB")))
 
-	match Reader.Open("/tmp/lin-mmdb-does-not-exist-987654.mmdb") {
+	match Reader.Open(tmpDir + sep + "lin-mmdb-does-not-exist-987654.mmdb") {
 		.Err(e) => t.Equal(e.kind, .IoError)
 		.Ok(_) => t.Fail("expected IoError for missing file")
 	}
