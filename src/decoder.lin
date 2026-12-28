@@ -305,6 +305,7 @@ fun DecodeInner(data: Slice[U8], startOffset: I64, depth: I64, var visited: List
 			return .Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: double must be 8 bytes"))
 		}
 		let bits = try ReadUintBE(data, offset, 8)
+		// SAFETY: BitCast between same-width primitive value types (U64 -> F64) is always well-defined.
 		let v = unsafe { mem.BitCast[F64, U64](bits) }
 		return .Ok(DecodeResult{ value: MmdbValue.F64(v); nextOffset: offset + 8 })
 	}
@@ -369,6 +370,7 @@ fun DecodeInner(data: Slice[U8], startOffset: I64, depth: I64, var visited: List
 			return .Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: float must be 4 bytes"))
 		}
 		let bits = try ReadUintBE(data, offset, 4)
+		// SAFETY: BitCast between same-width primitive value types (U32 -> F32) is always well-defined.
 		let v = unsafe { mem.BitCast[F32, U32](bits as U32) }
 		return .Ok(DecodeResult{ value: MmdbValue.F32(v); nextOffset: offset + 4 })
 	}
