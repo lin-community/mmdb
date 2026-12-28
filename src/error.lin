@@ -1,0 +1,136 @@
+//! Error types for the MaxMind DB (`.mmdb`) reader.
+
+/// Machine-matchable category for an MMDB parsing, decoding, or lookup error.
+pub enum MmdbErrorKind {
+	InvalidMetadata
+	MissingMetadataMarker
+	InvalidSeparator
+	InvalidRecordSize
+	InvalidIpVersion
+	InvalidDataType
+	InvalidIp
+	TruncatedData
+	OutOfBounds
+	PointerCycle
+	MaxDepthExceeded
+	CorruptTree
+	IoError
+}
+
+def MmdbErrorKind: Eq {
+	pub fun Eq(self, other: MmdbErrorKind) -> Bool {
+		match self {
+			.InvalidMetadata => match other {
+				.InvalidMetadata => true
+				_ => false
+			}
+			.MissingMetadataMarker => match other {
+				.MissingMetadataMarker => true
+				_ => false
+			}
+			.InvalidSeparator => match other {
+				.InvalidSeparator => true
+				_ => false
+			}
+			.InvalidRecordSize => match other {
+				.InvalidRecordSize => true
+				_ => false
+			}
+			.InvalidIpVersion => match other {
+				.InvalidIpVersion => true
+				_ => false
+			}
+			.InvalidDataType => match other {
+				.InvalidDataType => true
+				_ => false
+			}
+			.InvalidIp => match other {
+				.InvalidIp => true
+				_ => false
+			}
+			.TruncatedData => match other {
+				.TruncatedData => true
+				_ => false
+			}
+			.OutOfBounds => match other {
+				.OutOfBounds => true
+				_ => false
+			}
+			.PointerCycle => match other {
+				.PointerCycle => true
+				_ => false
+			}
+			.MaxDepthExceeded => match other {
+				.MaxDepthExceeded => true
+				_ => false
+			}
+			.CorruptTree => match other {
+				.CorruptTree => true
+				_ => false
+			}
+			.IoError => match other {
+				.IoError => true
+				_ => false
+			}
+		}
+	}
+}
+
+def MmdbErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidMetadata => "invalid metadata"
+			.MissingMetadataMarker => "missing metadata marker"
+			.InvalidSeparator => "invalid data section separator"
+			.InvalidRecordSize => "invalid record size"
+			.InvalidIpVersion => "invalid ip version"
+			.InvalidDataType => "invalid data type"
+			.InvalidIp => "invalid ip"
+			.TruncatedData => "truncated data"
+			.OutOfBounds => "out of bounds"
+			.PointerCycle => "pointer cycle"
+			.MaxDepthExceeded => "max depth exceeded"
+			.CorruptTree => "corrupt search tree"
+			.IoError => "io error"
+		}
+	}
+}
+
+/// Structured error returned by MMDB metadata parsing, value decoding, and lookups.
+pub struct MmdbError {
+	pub kind: MmdbErrorKind
+	pub offset: I64
+	pub message: String
+}
+
+def MmdbError {
+	/// Creates a new `MmdbError` with `kind` and `message` (no byte offset).
+	pub fun New(kind: MmdbErrorKind, message: String) -> MmdbError {
+		MmdbError{ kind: kind; offset: -1; message: message }
+	}
+
+	/// Creates a new `MmdbError` anchored at byte `offset`.
+	pub fun At(kind: MmdbErrorKind, offset: I64, message: String) -> MmdbError {
+		MmdbError{ kind: kind; offset: offset; message: message }
+	}
+}
+
+def MmdbError: Eq {
+	pub fun Eq(self, other: MmdbError) -> Bool {
+		self.kind == other.kind && self.offset == other.offset && self.message == other.message
+	}
+}
+
+def MmdbError: ToString {
+	pub fun ToString(self) -> String {
+		let base = if self.message.Len() == 0 {
+			self.kind.ToString()
+		} else {
+			self.message
+		}
+		if self.offset >= 0 {
+			return "${base} (at offset ${self.offset})"
+		}
+		base
+	}
+}

@@ -1,0 +1,784 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.mem
+import std.fs
+import std.testing
+
+// ---------------------------------------------------------------------------
+// Synthetic MMDB v2 binary builder (pure Lin, no external fixtures)
+// ---------------------------------------------------------------------------
+
+struct SynthNode {
+	left: I64
+	right: I64
+}
+
+struct SynthBuilder {
+	recordSize: I64
+	ipVersion: I64
+	nodes: List[SynthNode]
+	data: List[U8]
+}
+
+def SynthBuilder {
+	fun New(recordSize: I64, ipVersion: I64) -> SynthBuilder {
+		let nodes: List[SynthNode] = []
+		nodes.Push(SynthNode{ left: -1; right: -1 })
+		SynthBuilder{
+			recordSize: recordSize
+			ipVersion: ipVersion
+			nodes: nodes
+			data: []
+		}
+	}
+
+	fun PushU8(var self, b: U8) {
+		self.data.Push(b)
+	}
+
+	fun PushControl(var self, typeNum: I64, size: I64) {
+		if typeNum <= 7 {
+			if size < 29 {
+				self.PushU8(((typeNum << 5) | size) as U8)
+			} else if size < 285 {
+				self.PushU8(((typeNum << 5) | 29) as U8)
+				self.PushU8((size - 29) as U8)
+			} else {
+				self.PushU8(((typeNum << 5) | 30) as U8)
+				let v = size - 285
+				self.PushU8(((v >> 8) & 0xFF) as U8)
+				self.PushU8((v & 0xFF) as U8)
+			}
+			return
+		}
+		let ext = (typeNum - 7) as U8
+		if size < 29 {
+			self.PushU8(size as U8)
+			self.PushU8(ext)
+		} else if size < 285 {
+			self.PushU8(29u8)
+			self.PushU8(ext)
+			self.PushU8((size - 29) as U8)
+		} else {
+			self.PushU8(30u8)
+			self.PushU8(ext)
+			let v = size - 285
+			self.PushU8(((v >> 8) & 0xFF) as U8)
+			self.PushU8((v & 0xFF) as U8)
+		}
+	}
+
+	fun PushPointerTo(var self, target: I64) {
+		if target < 2048 {
+			self.PushU8((0x20 | ((target >> 8) & 0x07)) as U8)
+			self.PushU8((target & 0xFF) as U8)
+		} else if target < 526336 {
+			let v = target - 2048
+			self.PushU8((0x28 | ((v >> 16) & 0x07)) as U8)
+			self.PushU8(((v >> 8) & 0xFF) as U8)
+			self.PushU8((v & 0xFF) as U8)
+		} else {
+			self.PushU8(0x38u8)
+			self.PushU8(((target >> 24) & 0xFF) as U8)
+			self.PushU8(((target >> 16) & 0xFF) as U8)
+			self.PushU8(((target >> 8) & 0xFF) as U8)
+			self.PushU8((target & 0xFF) as U8)
+		}
+	}
+
+	fun PushUtf8(var self, s: String) -> I64 {
+		let off = self.data.Len()
+		let bytes = s.Bytes()
+		self.PushControl(2, bytes.Len())
+		var i: I64 = 0
+		for i < bytes.Len() {
+			self.PushU8(bytes[i])
+			i += 1
+		}
+		off
+	}
+
+	fun PushBytes(var self, bs: Slice[U8]) -> I64 {
+		let off = self.data.Len()
+		self.PushControl(4, bs.Len())
+		var i: I64 = 0
+		for i < bs.Len() {
+			self.PushU8(bs[i])
+			i += 1
+		}
+		off
+	}
+
+	fun PushUintBE(var self, typeNum: I64, val: U64, maxBytes: I64) -> I64 {
+		let off = self.data.Len()
+		var n = maxBytes
+		for n > 0 {
+			let shift = ((n - 1) * 8) as U64
+			if ((val >> shift) & 0xFFu64) != 0u64 {
+				break
+			}
+			n -= 1
+		}
+		self.PushControl(typeNum, n)
+		var i = n - 1
+		for i >= 0 {
+			self.PushU8(((val >> ((i * 8) as U64)) & 0xFFu64) as U8)
+			i -= 1
+		}
+		off
+	}
+
+	fun PushU128(var self, hi: U64, lo: U64) -> I64 {
+		let off = self.data.Len()
+		var raw = Array[U8, 16].Zero()
+		var i: I64 = 0
+		for i < 8 {
+			raw[i] = ((hi >> (((7 - i) * 8) as U64)) & 0xFFu64) as U8
+			raw[8 + i] = ((lo >> (((7 - i) * 8) as U64)) & 0xFFu64) as U8
+			i += 1
+		}
+		var start: I64 = 0
+		for start < 16 && raw[start] == 0u8 {
+			start += 1
+		}
+		self.PushControl(10, 16 - start)
+		var k = start
+		for k < 16 {
+			self.PushU8(raw[k])
+			k += 1
+		}
+		off
+	}
+
+	fun PushI32(var self, val: I32) -> I64 {
+		let off = self.data.Len()
+		let bits = val as U32
+		if bits == 0u32 {
+			self.PushControl(8, 0)
+			return off
+		}
+		self.PushControl(8, 4)
+		self.PushU8(((bits >> 24u32) & 0xFFu32) as U8)
+		self.PushU8(((bits >> 16u32) & 0xFFu32) as U8)
+		self.PushU8(((bits >> 8u32) & 0xFFu32) as U8)
+		self.PushU8((bits & 0xFFu32) as U8)
+		off
+	}
+
+	fun PushF64(var self, val: F64) -> I64 {
+		let off = self.data.Len()
+		let bits = unsafe { mem.BitCast[U64, F64](val) }
+		self.PushControl(3, 8)
+		var i: I64 = 7
+		for i >= 0 {
+			self.PushU8(((bits >> ((i * 8) as U64)) & 0xFFu64) as U8)
+			i -= 1
+		}
+		off
+	}
+
+	fun PushF32(var self, val: F32) -> I64 {
+		let off = self.data.Len()
+		let bits = unsafe { mem.BitCast[U32, F32](val) }
+		self.PushControl(15, 4)
+		var i: I64 = 3
+		for i >= 0 {
+			self.PushU8(((bits >> ((i * 8) as U32)) & 0xFFu32) as U8)
+			i -= 1
+		}
+		off
+	}
+
+	fun PushBool(var self, val: Bool) -> I64 {
+		let off = self.data.Len()
+		self.PushControl(14, if val { 1 } else { 0 })
+		off
+	}
+
+	fun PushCountryMap(var self, iso: String) -> I64 {
+		let off = self.data.Len()
+		self.PushControl(7, 1) // { "country": { "iso_code": iso } }
+		_ = self.PushUtf8("country")
+		self.PushControl(7, 1)
+		_ = self.PushUtf8("iso_code")
+		_ = self.PushUtf8(iso)
+		off
+	}
+
+	fun InsertPrefix(var self, ipBytes: Slice[U8], prefixLen: I64, dataOff: I64) {
+		// Encode leaf as negative sentinel: -(dataOff + 2) so -1 remains "not found".
+		let sentinel = -(dataOff + 2)
+		var node: I64 = 0
+		var bitIdx: I64 = 0
+		for bitIdx < prefixLen - 1 {
+			let b = ipBytes[bitIdx / 8]
+			let shift = (7 - bitIdx % 8) as U8
+			let bit = ((b >> shift) & 1u8) as I64
+			let cur = self.nodes[node]
+			let next = if bit == 0 { cur.left } else { cur.right }
+			if next >= 0 {
+				node = next
+			} else {
+				let newIdx = self.nodes.Len()
+				self.nodes.Push(SynthNode{ left: -1; right: -1 })
+				if bit == 0 {
+					self.nodes[node] = SynthNode{ left: newIdx; right: cur.right }
+				} else {
+					self.nodes[node] = SynthNode{ left: cur.left; right: newIdx }
+				}
+				node = newIdx
+			}
+			bitIdx += 1
+		}
+		let lastBitIdx = prefixLen - 1
+		let lb = ipBytes[lastBitIdx / 8]
+		let lshift = (7 - lastBitIdx % 8) as U8
+		let lastBit = ((lb >> lshift) & 1u8) as I64
+		let cur = self.nodes[node]
+		if lastBit == 0 {
+			self.nodes[node] = SynthNode{ left: sentinel; right: cur.right }
+		} else {
+			self.nodes[node] = SynthNode{ left: cur.left; right: sentinel }
+		}
+	}
+
+	fun ResolveRecord(self, raw: I64, nodeCount: I64) -> I64 {
+		if raw >= 0 {
+			return raw
+		}
+		if raw == -1 {
+			return nodeCount
+		}
+		let dataOff = -raw - 2
+		nodeCount + DATA_SECTION_SEPARATOR_SIZE + dataOff
+	}
+
+	fun EncodeMetadata(self, nodeCount: I64) -> List[U8] {
+		var mb = SynthBuilder.New(self.recordSize, self.ipVersion)
+		mb.PushControl(7, 8) // 8 metadata fields
+
+		_ = mb.PushUtf8("node_count")
+		_ = mb.PushUintBE(6, nodeCount as U64, 4)
+
+		_ = mb.PushUtf8("record_size")
+		_ = mb.PushUintBE(5, self.recordSize as U64, 2)
+
+		_ = mb.PushUtf8("ip_version")
+		_ = mb.PushUintBE(5, self.ipVersion as U64, 2)
+
+		_ = mb.PushUtf8("database_type")
+		_ = mb.PushUtf8("Synthetic-GeoIP2-Country")
+
+		_ = mb.PushUtf8("languages")
+		mb.PushControl(11, 2)
+		_ = mb.PushUtf8("en")
+		_ = mb.PushUtf8("zh-CN")
+
+		_ = mb.PushUtf8("binary_format_major_version")
+		_ = mb.PushUintBE(5, 2u64, 2)
+
+		_ = mb.PushUtf8("binary_format_minor_version")
+		_ = mb.PushUintBE(5, 0u64, 2)
+
+		_ = mb.PushUtf8("build_epoch")
+		_ = mb.PushUintBE(9, 1735689600u64, 8)
+
+		mb.data
+	}
+
+	fun Build(self) -> List[U8] {
+		let out: List[U8] = []
+		let nodeCount = self.nodes.Len()
+		var i: I64 = 0
+		for i < nodeCount {
+			let n = self.nodes[i]
+			// Note: raw == -1 means "not found", raw < -1 is data sentinel.
+			// Distinguish via sentinel encoding in InsertPrefix: dataOff >= 0 => -(dataOff + 2)
+			let leftRec = self.ResolveRecord(n.left, nodeCount)
+			let rightRec = self.ResolveRecord(n.right, nodeCount)
+			if self.recordSize == 24 {
+				out.Push(((leftRec >> 16) & 0xFF) as U8)
+				out.Push(((leftRec >> 8) & 0xFF) as U8)
+				out.Push((leftRec & 0xFF) as U8)
+				out.Push(((rightRec >> 16) & 0xFF) as U8)
+				out.Push(((rightRec >> 8) & 0xFF) as U8)
+				out.Push((rightRec & 0xFF) as U8)
+			} else if self.recordSize == 28 {
+				let mid = (((leftRec >> 24) & 0x0F) << 4) | ((rightRec >> 24) & 0x0F)
+				out.Push(((leftRec >> 16) & 0xFF) as U8)
+				out.Push(((leftRec >> 8) & 0xFF) as U8)
+				out.Push((leftRec & 0xFF) as U8)
+				out.Push(mid as U8)
+				out.Push(((rightRec >> 16) & 0xFF) as U8)
+				out.Push(((rightRec >> 8) & 0xFF) as U8)
+				out.Push((rightRec & 0xFF) as U8)
+			} else {
+				out.Push(((leftRec >> 24) & 0xFF) as U8)
+				out.Push(((leftRec >> 16) & 0xFF) as U8)
+				out.Push(((leftRec >> 8) & 0xFF) as U8)
+				out.Push((leftRec & 0xFF) as U8)
+				out.Push(((rightRec >> 24) & 0xFF) as U8)
+				out.Push(((rightRec >> 16) & 0xFF) as U8)
+				out.Push(((rightRec >> 8) & 0xFF) as U8)
+				out.Push((rightRec & 0xFF) as U8)
+			}
+			i += 1
+		}
+
+		// 16 zero-byte separator
+		var s: I64 = 0
+		for s < DATA_SECTION_SEPARATOR_SIZE {
+			out.Push(0u8)
+			s += 1
+		}
+
+		// Data section
+		var d: I64 = 0
+		for d < self.data.Len() {
+			out.Push(self.data[d])
+			d += 1
+		}
+
+		// Metadata marker: \xAB\xCD\xEFMaxMind.com
+		out.Push(0xABu8)
+		out.Push(0xCDu8)
+		out.Push(0xEFu8)
+		let markerStr = "MaxMind.com".Bytes()
+		var mi: I64 = 0
+		for mi < markerStr.Len() {
+			out.Push(markerStr[mi])
+			mi += 1
+		}
+
+		// Metadata map
+		let meta = self.EncodeMetadata(nodeCount)
+		var mei: I64 = 0
+		for mei < meta.Len() {
+			out.Push(meta[mei])
+			mei += 1
+		}
+
+		out
+	}
+}
+
+fun AddPrefix(var b: SynthBuilder, ipBytes: Slice[U8], prefixLen: I64, dataOff: I64) {
+	b.InsertPrefix(ipBytes, prefixLen, dataOff)
+}
+
+fun BuildFixed(b: SynthBuilder) -> List[U8] {
+	b.Build()
+}
+
+fun V4(a: U8, b: U8, c: U8, d: U8) -> List[U8] {
+	[a, b, c, d]
+}
+
+fun V4Mapped(a: U8, b: U8, c: U8, d: U8) -> List[U8] {
+	[0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, a, b, c, d]
+}
+
+fun V4Compat(a: U8, b: U8, c: U8, d: U8) -> List[U8] {
+	[0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, a, b, c, d]
+}
+
+fun VerifyRecordSize(t: ^testing.Test, recordSize: I64) {
+	var b = SynthBuilder.New(recordSize, 4)
+	let us = b.PushCountryMap("US")
+	let cn = b.PushCountryMap("CN")
+	let jp = b.PushCountryMap("JP")
+	AddPrefix(var b, V4(1u8, 1u8, 1u8, 0u8).AsSlice(), 24, us)
+	AddPrefix(var b, V4(223u8, 5u8, 5u8, 0u8).AsSlice(), 24, cn)
+	AddPrefix(var b, V4(133u8, 0u8, 0u8, 0u8).AsSlice(), 8, jp)
+
+	let raw = BuildFixed(b)
+	let reader = match Reader.FromBytes(raw.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("FromBytes failed for record_size=${recordSize}: ${e}")
+			return
+		}
+	}
+	let meta = reader.Metadata()
+	t.Equal(meta.recordSize, recordSize as U16)
+	t.Equal(meta.ipVersion, 4u16)
+	t.Equal(meta.databaseType, "Synthetic-GeoIP2-Country")
+	t.Equal(meta.binaryFormatMajorVersion, 2u16)
+	t.Equal(meta.buildEpoch, 1735689600u64)
+
+	t.Equal(reader.LookupIsoCode("1.1.1.1"), .Ok(.Some("US")))
+	t.Equal(reader.LookupIsoCode("1.1.1.255"), .Ok(.Some("US")))
+	t.Equal(reader.LookupIsoCode("223.5.5.5"), .Ok(.Some("CN")))
+	t.Equal(reader.LookupIsoCode("133.42.1.9"), .Ok(.Some("JP")))
+	t.Equal(reader.LookupIsoCode("8.8.8.8"), .Ok(.None))
+}
+
+@Test
+fun TestRecordSizes24_28_32(t: ^testing.Test) {
+	VerifyRecordSize(t, 24)
+	VerifyRecordSize(t, 28)
+	VerifyRecordSize(t, 32)
+}
+
+@Test
+fun TestIpv4InIpv6TreeMappedAndCompat(t: ^testing.Test) {
+	var b = SynthBuilder.New(24, 6)
+	let us = b.PushCountryMap("US")
+	let de = b.PushCountryMap("DE")
+	let fr = b.PushCountryMap("FR")
+
+	// ::ffff:1.1.1.0/120 -> US (IPv4-mapped)
+	AddPrefix(var b, V4Mapped(1u8, 1u8, 1u8, 0u8).AsSlice(), 120, us)
+	// ::2.2.2.0/120 -> DE (IPv4-compatible fallback)
+	AddPrefix(var b, V4Compat(2u8, 2u8, 2u8, 0u8).AsSlice(), 120, de)
+	// 2001:4860::/32 -> FR (native IPv6)
+	let v6fr: List[U8] = [
+		0x20u8, 0x01u8, 0x48u8, 0x60u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+	]
+	AddPrefix(var b, v6fr.AsSlice(), 32, fr)
+
+	let raw = BuildFixed(b)
+	let reader = match Reader.FromBytes(raw.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("FromBytes ipv6 failed: ${e}")
+			return
+		}
+	}
+
+	t.Equal(reader.LookupIsoCode("1.1.1.42"), .Ok(.Some("US")))
+	t.Equal(reader.LookupIsoCode("::ffff:1.1.1.42"), .Ok(.Some("US")))
+	t.Equal(reader.LookupIsoCode("2.2.2.9"), .Ok(.Some("DE")))
+	t.Equal(reader.LookupIsoCode("2001:4860:4860::8888"), .Ok(.Some("FR")))
+	t.Equal(reader.LookupIsoCode("9.9.9.9"), .Ok(.None))
+}
+
+@Test
+fun TestNestedPointerCompressionAndRegisteredCountry(t: ^testing.Test) {
+	var b = SynthBuilder.New(28, 6)
+	let keyIso = b.PushUtf8("iso_code")
+	let valSg = b.PushUtf8("SG")
+	let keyCountry = b.PushUtf8("country")
+	let keyRegCountry = b.PushUtf8("registered_country")
+
+	let innerSg = b.data.Len()
+	b.PushControl(7, 1)
+	b.PushPointerTo(keyIso)
+	b.PushPointerTo(valSg)
+
+	// Chained pointer pointing to innerSg
+	let innerPtr = b.data.Len()
+	b.PushPointerTo(innerSg)
+
+	// Root 1: { "country": -> -> { "iso_code": "SG" } }
+	let root1 = b.data.Len()
+	b.PushControl(7, 1)
+	b.PushPointerTo(keyCountry)
+	b.PushPointerTo(innerPtr)
+
+	// Root 2: { "registered_country": -> { "iso_code": "SG" } } (DAG reuse!)
+	let root2 = b.data.Len()
+	b.PushControl(7, 1)
+	b.PushPointerTo(keyRegCountry)
+	b.PushPointerTo(innerSg)
+
+	AddPrefix(var b, V4Mapped(10u8, 0u8, 0u8, 0u8).AsSlice(), 112, root1)
+	AddPrefix(var b, V4Mapped(10u8, 1u8, 0u8, 0u8).AsSlice(), 112, root2)
+
+	let raw = BuildFixed(b)
+	let reader = match Reader.FromBytes(raw.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("FromBytes failed: ${e}")
+			return
+		}
+	}
+	t.Equal(reader.LookupIsoCode("10.0.0.1"), .Ok(.Some("SG")))
+	t.Equal(reader.LookupIsoCode("10.1.0.5"), .Ok(.Some("SG")))
+}
+
+@Test
+fun TestAllValueTypesRoundTrip(t: ^testing.Test) {
+	var b = SynthBuilder.New(24, 4)
+	let off = b.data.Len()
+	b.PushControl(7, 11) // 11 keys
+
+	_ = b.PushUtf8("utf8")
+	_ = b.PushUtf8("hello-mmdb")
+
+	_ = b.PushUtf8("bytes")
+	let rawBytes: List[U8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+	_ = b.PushBytes(rawBytes.AsSlice())
+
+	_ = b.PushUtf8("u16")
+	_ = b.PushUintBE(5, 65000u64, 2)
+
+	_ = b.PushUtf8("u32")
+	_ = b.PushUintBE(6, 0xCAFEBABEu64, 4)
+
+	_ = b.PushUtf8("u64")
+	_ = b.PushUintBE(9, 0x0123456789ABCDEFu64, 8)
+
+	_ = b.PushUtf8("u128")
+	_ = b.PushU128(0x1122334455667788u64, 0x99AABBCCDDEEFF00u64)
+
+	_ = b.PushUtf8("i32_neg")
+	_ = b.PushI32(-42i32)
+
+	_ = b.PushUtf8("f64")
+	_ = b.PushF64(37.7749)
+
+	_ = b.PushUtf8("f32")
+	_ = b.PushF32(1.5f32)
+
+	_ = b.PushUtf8("bool_true")
+	_ = b.PushBool(true)
+
+	_ = b.PushUtf8("arr")
+	b.PushControl(11, 2)
+	_ = b.PushBool(false)
+	_ = b.PushUtf8("item")
+
+	AddPrefix(var b, V4(192u8, 0u8, 2u8, 0u8).AsSlice(), 24, off)
+	let raw = BuildFixed(b)
+	let reader = match Reader.FromBytes(raw.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("FromBytes failed: ${e}")
+			return
+		}
+	}
+	let val = match reader.LookupRaw(V4(192u8, 0u8, 2u8, 1u8).AsSlice()) {
+		.Ok(.Some(v)) => v
+		_ => {
+			t.Fail("expected value for 192.0.2.1")
+			return
+		}
+	}
+	t.Equal(val.GetUtf8("utf8"), .Some("hello-mmdb"))
+	match val.Get("bytes") {
+		.Some(.Bytes(bs)) => {
+			t.Equal(bs.Len(), 4)
+			t.Equal(bs[0], 0xDEu8)
+			t.Equal(bs[3], 0xEFu8)
+		}
+		_ => t.Fail("expected bytes")
+	}
+	match val.Get("u16") {
+		.Some(.U16(v)) => t.Equal(v, 65000u16)
+		_ => t.Fail("expected u16")
+	}
+	match val.Get("u32") {
+		.Some(.U32(v)) => t.Equal(v, 0xCAFEBABEu32)
+		_ => t.Fail("expected u32")
+	}
+	match val.Get("u64") {
+		.Some(.U64(v)) => t.Equal(v, 0x0123456789ABCDEFu64)
+		_ => t.Fail("expected u64")
+	}
+	match val.Get("u128") {
+		.Some(.U128(hi, lo)) => {
+			t.Equal(hi, 0x1122334455667788u64)
+			t.Equal(lo, 0x99AABBCCDDEEFF00u64)
+		}
+		_ => t.Fail("expected u128")
+	}
+	match val.Get("i32_neg") {
+		.Some(.I32(v)) => t.Equal(v, -42i32)
+		_ => t.Fail("expected i32")
+	}
+	match val.Get("f64") {
+		.Some(.F64(v)) => t.Assert(v == 37.7749)
+		_ => t.Fail("expected f64")
+	}
+	match val.Get("f32") {
+		.Some(.F32(v)) => t.Assert(v == 1.5f32)
+		_ => t.Fail("expected f32")
+	}
+	match val.Get("bool_true") {
+		.Some(.Bool(v)) => t.Assert(v)
+		_ => t.Fail("expected bool true")
+	}
+	match val.Get("arr") {
+		.Some(.Array(a)) => {
+			t.Equal(a.Len(), 2)
+			match a[0] {
+				.Bool(v) => t.Assert(!v)
+				_ => t.Fail("expected bool false")
+			}
+			t.Equal(a[1].AsUtf8(), .Some("item"))
+		}
+		_ => t.Fail("expected array")
+	}
+}
+
+@Test
+fun TestPointerCycleAndMaxDepthProtection(t: ^testing.Test) {
+	// Direct self-referencing pointer at offset 0 -> 0
+	let selfLoop: List[U8] = [0x20u8, 0x00u8]
+	match DecodeValue(selfLoop.AsSlice(), 0) {
+		.Err(e) => t.Equal(e.kind, .PointerCycle)
+		.Ok(_) => t.Fail("expected PointerCycle for self-loop")
+	}
+
+	// Mutual 2-pointer cycle: 0 -> 2, 2 -> 0
+	let mutual: List[U8] = [0x20u8, 0x02u8, 0x20u8, 0x00u8]
+	match DecodeValue(mutual.AsSlice(), 0) {
+		.Err(e) => t.Equal(e.kind, .PointerCycle)
+		.Ok(_) => t.Fail("expected PointerCycle for mutual loop")
+	}
+
+	// Map -> Pointer back to Map offset 0
+	let mapCycle: List[U8] = [0xE1u8, 0x41u8, b'k', 0x20u8, 0x00u8]
+	// map of 1 entry
+	// utf8 key "k"
+	// pointer to offset 0
+	match DecodeValue(mapCycle.AsSlice(), 0) {
+		.Err(e) => t.Equal(e.kind, .PointerCycle)
+		.Ok(_) => t.Fail("expected PointerCycle for map cycle")
+	}
+
+	// Deeply nested arrays exceeding MAX_DECODE_DEPTH (32)
+	let deep: List[U8] = []
+	var d: I64 = 0
+	for d < 35 {
+		deep.Push(0x01u8) // extended type 0, size 1
+		deep.Push(0x04u8) // ext 4 => 7 + 4 = 11 (Array)
+		d += 1
+	}
+	deep.Push(0x40u8) // empty utf8 leaf
+	match DecodeValue(deep.AsSlice(), 0) {
+		.Err(e) => t.Equal(e.kind, .MaxDepthExceeded)
+		.Ok(_) => t.Fail("expected MaxDepthExceeded for depth 35")
+	}
+
+	// Pointer chain exceeding MAX_DECODE_DEPTH (32)
+	let chain: List[U8] = []
+	var p: I64 = 0
+	for p < 34 {
+		let next = (p + 1) * 2
+		chain.Push((0x20 | ((next >> 8) & 0x07)) as U8)
+		chain.Push((next & 0xFF) as U8)
+		p += 1
+	}
+	chain.Push(0x40u8) // empty utf8 leaf
+	match DecodeValue(chain.AsSlice(), 0) {
+		.Err(e) => t.Equal(e.kind, .MaxDepthExceeded)
+		.Ok(_) => t.Fail("expected MaxDepthExceeded for pointer chain depth 34")
+	}
+}
+
+@Test
+fun TestTruncatedAndMalformedBuffers(t: ^testing.Test) {
+	// Empty buffer
+	let empty: List[U8] = []
+	match Reader.FromBytes(empty.AsSlice()) {
+		.Err(e) => t.Equal(e.kind, .MissingMetadataMarker)
+		.Ok(_) => t.Fail("expected error on empty buffer")
+	}
+
+	// Build a valid DB and test truncated suffixes/prefixes
+	var b = SynthBuilder.New(24, 4)
+	let us = b.PushCountryMap("US")
+	AddPrefix(var b, V4(1u8, 2u8, 3u8, 0u8).AsSlice(), 24, us)
+	let valid = BuildFixed(b)
+
+	// Truncate last byte (corrupts metadata)
+	match Reader.FromBytes(valid.AsSlice()[0..valid.Len() - 1]) {
+		.Err(_) => .()
+		.Ok(_) => t.Fail("expected error on truncated metadata")
+	}
+
+	// Truncate right after marker
+	match Reader.FromBytes(valid.AsSlice()[0..valid.Len() - 20]) {
+		.Err(_) => .()
+		.Ok(_) => t.Fail("expected error when metadata missing")
+	}
+
+	// Corrupt separator byte
+	let badSep: List[U8] = []
+	var i: I64 = 0
+	for i < valid.Len() {
+		badSep.Push(valid[i])
+		i += 1
+	}
+	let sepPos = b.nodes.Len() * 6
+	badSep[sepPos] = 0xFFu8
+	match Reader.FromBytes(badSep.AsSlice()) {
+		.Err(e) => t.Equal(e.kind, .InvalidSeparator)
+		.Ok(_) => t.Fail("expected InvalidSeparator")
+	}
+
+	// Invalid IP string / length against valid reader
+	let reader = match Reader.FromBytes(valid.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("unexpected error: ${e}")
+			return
+		}
+	}
+	match reader.LookupIsoCode("not-an-ip") {
+		.Err(e) => t.Equal(e.kind, .InvalidIp)
+		.Ok(_) => t.Fail("expected InvalidIp")
+	}
+	let badLen: List[U8] = [1u8, 2u8, 3u8]
+	match reader.LookupRaw(badLen.AsSlice()) {
+		.Err(e) => t.Equal(e.kind, .InvalidIp)
+		.Ok(_) => t.Fail("expected InvalidIp for 3-byte slice")
+	}
+	let v6Bytes: List[U8] = [
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8
+	]
+	match reader.LookupRaw(v6Bytes.AsSlice()) {
+		.Err(e) => t.Equal(e.kind, .InvalidIp)
+		.Ok(_) => t.Fail("expected InvalidIp for IPv6 on IPv4 DB")
+	}
+
+	// Truncated decoder inputs
+	let truncStr: List[U8] = [0x45u8, b'a', b'b'] // claims 5 bytes, only 2 present
+	match DecodeValue(truncStr.AsSlice(), 0) {
+		.Err(e) => t.Equal(e.kind, .TruncatedData)
+		.Ok(_) => t.Fail("expected TruncatedData")
+	}
+
+	let oobPtr: List[U8] = [0x20u8, 0x7Fu8] // pointer to offset 127 in 2-byte buffer
+	match DecodeValue(oobPtr.AsSlice(), 0) {
+		.Err(e) => t.Equal(e.kind, .OutOfBounds)
+		.Ok(_) => t.Fail("expected OutOfBounds")
+	}
+}
+
+@When(BuildTarget.HAS_FS)
+@Test
+fun TestOpenFromFile(t: ^testing.Test) {
+	var b = SynthBuilder.New(32, 4)
+	let gb = b.PushCountryMap("GB")
+	AddPrefix(var b, V4(51u8, 10u8, 0u8, 0u8).AsSlice(), 16, gb)
+	let raw = BuildFixed(b)
+
+	let tmpPath = "/tmp/lin-mmdb-synthetic-test.mmdb"
+	match fs.WriteBytes(tmpPath, raw.AsSlice()) {
+		.Ok(_) => .()
+		.Err(e) => {
+			t.Fail("WriteBytes failed: ${e}")
+			return
+		}
+	}
+	defer {
+		_ = fs.Remove(tmpPath)
+	}
+
+	let reader = match Reader.Open(tmpPath) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Reader.Open failed: ${e}")
+			return
+		}
+	}
+	t.Equal(reader.LookupIsoCode("51.10.20.30"), .Ok(.Some("GB")))
+
+	match Reader.Open("/tmp/lin-mmdb-does-not-exist-987654.mmdb") {
+		.Err(e) => t.Equal(e.kind, .IoError)
+		.Ok(_) => t.Fail("expected IoError for missing file")
+	}
+}

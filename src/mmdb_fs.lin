@@ -1,0 +1,17 @@
+//! Filesystem loader for `Reader.Open`, gated by `BuildTarget.HAS_FS`.
+
+@file:When(BuildTarget.HAS_FS)
+
+import std.fs
+
+def Reader {
+	/// Opens and parses an MMDB database file from disk.
+	@When(BuildTarget.HAS_FS)
+	pub fun Open(path: String) -> Reader ! MmdbError {
+		let bytes = match fs.ReadBytes(path) {
+			.Ok(b) => b
+			.Err(e) => return .Err(MmdbError.New(.IoError, "mmdb: failed to open '${path}': ${e}"))
+		}
+		Reader.FromBytes(bytes.AsSlice())
+	}
+}

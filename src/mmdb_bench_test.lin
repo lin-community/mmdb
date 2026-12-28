@@ -1,0 +1,35 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BuildBenchDb(recordSize: I64) -> List[U8] {
+	var b = SynthBuilder.New(recordSize, 4)
+	let us = b.PushCountryMap("US")
+	let cn = b.PushCountryMap("CN")
+	let de = b.PushCountryMap("DE")
+	AddPrefix(var b, V4(1u8, 1u8, 1u8, 0u8).AsSlice(), 24, us)
+	AddPrefix(var b, V4(223u8, 5u8, 5u8, 0u8).AsSlice(), 24, cn)
+	AddPrefix(var b, V4(194u8, 25u8, 2u8, 0u8).AsSlice(), 24, de)
+	BuildFixed(b)
+}
+
+@Bench
+fun BenchLookupRaw24Bit(b: ^testing.Bench) {
+	let raw = BuildBenchDb(24)
+	let reader = match Reader.FromBytes(raw.AsSlice()) {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	let ip = V4(1u8, 1u8, 1u8, 1u8)
+	b.Iter(() => { b.Keep(reader.LookupRaw(ip.AsSlice())) })
+}
+
+@Bench
+fun BenchLookupIsoCode32Bit(b: ^testing.Bench) {
+	let raw = BuildBenchDb(32)
+	let reader = match Reader.FromBytes(raw.AsSlice()) {
+		.Ok(r) => r
+		.Err(_) => return
+	}
+	b.Iter(() => { b.Keep(reader.LookupIsoCode("223.5.5.5")) })
+}

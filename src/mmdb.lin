@@ -1,0 +1,213 @@
+//! Pure-Lin MaxMind DB (`.mmdb`) v2 GeoIP reader.
+
+import std.net
+
+/// Reader for an in-memory MaxMind DB (`.mmdb`) database.
+pub struct Reader {
+	buf: List[U8]
+	metadata: MmdbMetadata
+	nodeByteSize: I64
+	treeSize: I64
+	dataSectionStart: I64
+	dataSectionEnd: I64
+}
+
+fun CopySliceToList(data: Slice[U8]) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	let n = data.Len()
+	for i < n {
+		out.Push(data[i])
+		i += 1
+	}
+	out
+}
+
+def Reader {
+	/// Parses and validates an MMDB database from raw bytes.
+	///
+	/// Copies `data` into an owned buffer so the returned `Reader` has no dangling references.
+	pub fun FromBytes(data: Slice[U8]) -> Reader ! MmdbError {
+		let markerOffset = try FindMetadataMarker(data)
+		let meta = try ParseMetadata(data, markerOffset)
+
+		let nodeByteSize = meta.NodeByteSize()
+		let nodeCountI64 = meta.nodeCount as I64
+		if nodeByteSize <= 0 || nodeCountI64 > markerOffset / nodeByteSize {
+			return .Err(MmdbError.New(.TruncatedData, "mmdb: search tree exceeds file bounds"))
+		}
+		let treeSize = nodeCountI64 * nodeByteSize
+		if markerOffset - treeSize < DATA_SECTION_SEPARATOR_SIZE {
+			return .Err(MmdbError.New(.TruncatedData, "mmdb: missing data section separator"))
+		}
+		var i: I64 = 0
+		for i < DATA_SECTION_SEPARATOR_SIZE {
+			if data[treeSize + i] != 0u8 {
+				return .Err(MmdbError.At(.InvalidSeparator, treeSize + i, "mmdb: data section separator must be 16 zero bytes"))
+			}
+			i += 1
+		}
+		let dataSectionStart = treeSize + DATA_SECTION_SEPARATOR_SIZE
+		let dataSectionEnd = markerOffset
+
+		.Ok(Reader{
+			buf: CopySliceToList(data)
+			metadata: meta
+			nodeByteSize: nodeByteSize
+			treeSize: treeSize
+			dataSectionStart: dataSectionStart
+			dataSectionEnd: dataSectionEnd
+		})
+	}
+
+	/// Returns the parsed metadata for this database.
+	pub fun Metadata(self) -> MmdbMetadata {
+		self.metadata
+	}
+
+	fun ReadRecord(self, node: I64, bit: I64) -> I64 ! MmdbError {
+		let base = node * self.nodeByteSize
+		if base < 0 || base + self.nodeByteSize > self.treeSize {
+			return .Err(MmdbError.At(.OutOfBounds, base, "mmdb: tree node out of bounds"))
+		}
+		let rs = self.metadata.recordSize
+		if rs == 24u16 {
+			let off = if bit == 0 { base } else { base + 3 }
+			let r = ((self.buf[off] as I64) << 16) | ((self.buf[off + 1] as I64) << 8) | (self.buf[off + 2] as I64)
+			return .Ok(r)
+		}
+		if rs == 28u16 {
+			let middle = self.buf[base + 3] as I64
+			if bit == 0 {
+				let r = (((middle >> 4) & 0x0F) << 24) | ((self.buf[base] as I64) << 16) |
+					((self.buf[base + 1] as I64) << 8) | (self.buf[base + 2] as I64)
+				return .Ok(r)
+			}
+			let r = ((middle & 0x0F) << 24) | ((self.buf[base + 4] as I64) << 16) |
+				((self.buf[base + 5] as I64) << 8) | (self.buf[base + 6] as I64)
+			return .Ok(r)
+		}
+		if rs == 32u16 {
+			let off = if bit == 0 { base } else { base + 4 }
+			let r = ((self.buf[off] as I64) << 24) | ((self.buf[off + 1] as I64) << 16) |
+				((self.buf[off + 2] as I64) << 8) | (self.buf[off + 3] as I64)
+			return .Ok(r)
+		}
+		.Err(MmdbError.New(.InvalidRecordSize, "mmdb: unsupported record size ${rs}"))
+	}
+
+	fun LookupExact(self, ipBytes: Slice[U8]) -> ?MmdbValue ! MmdbError {
+		let nodeCount = self.metadata.nodeCount as I64
+		if nodeCount == 0 {
+			return .Ok(.None)
+		}
+		var node: I64 = 0
+		let byteLen = ipBytes.Len()
+		var bi: I64 = 0
+		for bi < byteLen {
+			let cur = ipBytes[bi]
+			var shift: I64 = 7
+			for shift >= 0 {
+				let bit = ((cur >> (shift as U8)) & 1u8) as I64
+				let rec = try self.ReadRecord(node, bit)
+				if rec < nodeCount {
+					node = rec
+				} else if rec == nodeCount {
+					return .Ok(.None)
+				} else {
+					let dataOffset = rec - nodeCount - DATA_SECTION_SEPARATOR_SIZE
+					let dataLen = self.dataSectionEnd - self.dataSectionStart
+					if dataOffset < 0 || dataOffset >= dataLen {
+						return .Err(MmdbError.At(.OutOfBounds, dataOffset, "mmdb: record points outside data section"))
+					}
+					let dataSlice = self.buf.AsSlice()[self.dataSectionStart..self.dataSectionEnd]
+					let decoded = try DecodeValue(dataSlice, dataOffset)
+					return .Ok(.Some(decoded.value))
+				}
+				shift -= 1
+			}
+			bi += 1
+		}
+		.Err(MmdbError.New(.CorruptTree, "mmdb: search tree exhausted without reaching a record"))
+	}
+
+	/// Looks up raw network-order IP bytes (4 bytes for IPv4 or 16 bytes for IPv6).
+	///
+	/// For 4-byte IPv4 lookups against an IPv6 database, searches `::ffff:0:0/96` first
+	/// and falls back to `::/96` if no record is found.
+	pub fun LookupRaw(self, ipBytes: Slice[U8]) -> ?MmdbValue ! MmdbError {
+		let n = ipBytes.Len()
+		if n != 4 && n != 16 {
+			return .Err(MmdbError.New(.InvalidIp, "mmdb: IP address must be 4 or 16 bytes"))
+		}
+		if self.metadata.ipVersion == 4u16 {
+			if n != 4 {
+				return .Err(MmdbError.New(.InvalidIp, "mmdb: cannot look up 16-byte IPv6 address in IPv4 database"))
+			}
+			return self.LookupExact(ipBytes)
+		}
+		if n == 16 {
+			return self.LookupExact(ipBytes)
+		}
+		// IPv4 lookup in an IPv6 tree: try ::ffff:0:0/96 first, then ::/96.
+		var mapped = Array[U8, 16].Zero()
+		mapped[10] = 0xFFu8
+		mapped[11] = 0xFFu8
+		mapped[12] = ipBytes[0]
+		mapped[13] = ipBytes[1]
+		mapped[14] = ipBytes[2]
+		mapped[15] = ipBytes[3]
+		let mappedRes = try self.LookupExact(mapped.AsSlice())
+		match mappedRes {
+			.Some(v) => .Ok(.Some(v))
+			.None => {
+				var compat = Array[U8, 16].Zero()
+				compat[12] = ipBytes[0]
+				compat[13] = ipBytes[1]
+				compat[14] = ipBytes[2]
+				compat[15] = ipBytes[3]
+				self.LookupExact(compat.AsSlice())
+			}
+		}
+	}
+
+	/// Parses an IPv4 or IPv6 literal string and returns its ISO country code, if present.
+	///
+	/// Checks `country.iso_code`, falling back to `registered_country.iso_code` and
+	/// `represented_country.iso_code`.
+	pub fun LookupIsoCode(self, ipStr: String) -> ?String ! MmdbError {
+		let parsed = match net.IpAddr.Parse(ipStr) {
+			.Some(ip) => ip
+			.None => return .Err(MmdbError.New(.InvalidIp, "mmdb: invalid IP string '${ipStr}'"))
+		}
+		let found = match parsed {
+			.V4(octs) => try self.LookupRaw(octs.AsSlice())
+			.V6(octs) => try self.LookupRaw(octs.AsSlice())
+		}
+		let root = match found {
+			.Some(v) => v
+			.None => return .Ok(.None)
+		}
+		if let .Some(code) = ExtractIsoFromField(root, "country") {
+			return .Ok(.Some(code))
+		}
+		if let .Some(code) = ExtractIsoFromField(root, "registered_country") {
+			return .Ok(.Some(code))
+		}
+		if let .Some(code) = ExtractIsoFromField(root, "represented_country") {
+			return .Ok(.Some(code))
+		}
+		.Ok(.None)
+	}
+}
+
+fun ExtractIsoFromField(root: MmdbValue, field: String) -> ?String {
+	let sub = match root.Get(field) {
+		.Some(v) => v
+		.None => return .None
+	}
+	match sub.GetUtf8("iso_code") {
+		.Some(code) => if code.Len() > 0 { .Some(code) } else { .None }
+		.None => .None
+	}
+}

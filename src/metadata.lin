@@ -1,0 +1,213 @@
+//! MaxMind DB (`.mmdb`) metadata marker discovery and parsing.
+
+/// Maximum number of trailing bytes scanned for the metadata marker (`128 KiB`).
+pub const METADATA_MAX_SEARCH_BYTES: I64 = 131072
+
+/// Length of the 14-byte `\xAB\xCD\xEFMaxMind.com` metadata start marker.
+pub const METADATA_MARKER_LEN: I64 = 14
+
+/// Size in bytes of the zero-filled separator between the search tree and data section.
+pub const DATA_SECTION_SEPARATOR_SIZE: I64 = 16
+
+/// Parsed metadata describing an MMDB database file.
+pub struct MmdbMetadata {
+	pub nodeCount: U32
+	pub recordSize: U16
+	pub ipVersion: U16
+	pub databaseType: String
+	pub languages: List[String]
+	pub binaryFormatMajorVersion: U16
+	pub binaryFormatMinorVersion: U16
+	pub buildEpoch: U64
+	pub description: Map[String, String]
+}
+
+def MmdbMetadata {
+	/// Returns the size of a single search tree node in bytes (`(recordSize * 2) / 8`).
+	pub fun NodeByteSize(self) -> I64 {
+		self.recordSize as I64 * 2 / 8
+	}
+}
+
+fun MetadataMarkerByte(idx: I64) -> U8 {
+	if idx == 0 {
+		return 0xABu8
+	}
+	if idx == 1 {
+		return 0xCDu8
+	}
+	if idx == 2 {
+		return 0xEFu8
+	}
+	if idx == 3 {
+		return b'M'
+	}
+	if idx == 4 {
+		return b'a'
+	}
+	if idx == 5 {
+		return b'x'
+	}
+	if idx == 6 {
+		return b'M'
+	}
+	if idx == 7 {
+		return b'i'
+	}
+	if idx == 8 {
+		return b'n'
+	}
+	if idx == 9 {
+		return b'd'
+	}
+	if idx == 10 {
+		return b'.'
+	}
+	if idx == 11 {
+		return b'c'
+	}
+	if idx == 12 {
+		return b'o'
+	}
+	b'm'
+}
+
+/// Searches backwards within the trailing `METADATA_MAX_SEARCH_BYTES` of `data`
+/// and returns the starting offset of the last `\xAB\xCD\xEFMaxMind.com` marker.
+pub fun FindMetadataMarker(data: Slice[U8]) -> I64 ! MmdbError {
+	let total = data.Len()
+	if total < METADATA_MARKER_LEN {
+		return .Err(MmdbError.New(.MissingMetadataMarker, "mmdb: buffer too small to contain metadata marker"))
+	}
+	let maxStart = total - METADATA_MARKER_LEN
+	let minStart = if total > METADATA_MAX_SEARCH_BYTES {
+		total - METADATA_MAX_SEARCH_BYTES
+	} else {
+		0
+	}
+	var pos = maxStart
+	for pos >= minStart {
+		var matched = true
+		var k: I64 = 0
+		for k < METADATA_MARKER_LEN {
+			if data[pos + k] != MetadataMarkerByte(k) {
+				matched = false
+				break
+			}
+			k += 1
+		}
+		if matched {
+			return .Ok(pos)
+		}
+		pos -= 1
+	}
+	.Err(MmdbError.New(.MissingMetadataMarker, "mmdb: metadata marker not found"))
+}
+
+fun RequireU64Field(m: Map[String, MmdbValue], key: String) -> U64 ! MmdbError {
+	let val = match m.Get(key) {
+		.Some(v) => v
+		.None => return .Err(MmdbError.New(.InvalidMetadata, "mmdb: missing metadata field '${key}'"))
+	}
+	match val.AsU64() {
+		.Some(u) => .Ok(u)
+		.None => .Err(MmdbError.New(.InvalidMetadata, "mmdb: metadata field '${key}' must be an unsigned integer"))
+	}
+}
+
+/// Parses and validates the metadata map starting immediately after the marker at `markerOffset`.
+pub fun ParseMetadata(data: Slice[U8], markerOffset: I64) -> MmdbMetadata ! MmdbError {
+	let metaStart = markerOffset + METADATA_MARKER_LEN
+	if metaStart < 0 || metaStart >= data.Len() {
+		return .Err(MmdbError.At(.TruncatedData, metaStart, "mmdb: metadata section is empty"))
+	}
+	let metaSlice = data[metaStart..data.Len()]
+	let decoded = try DecodeValue(metaSlice, 0)
+	let m = match decoded.value {
+		.Map(mapVal) => mapVal
+		_ => return .Err(MmdbError.At(.InvalidMetadata, metaStart, "mmdb: metadata root must be a map"))
+	}
+
+	let nodeCountU64 = try RequireU64Field(m, "node_count")
+	if nodeCountU64 > 0xFFFFFFFFu64 {
+		return .Err(MmdbError.New(.InvalidMetadata, "mmdb: node_count exceeds u32 range"))
+	}
+
+	let recordSizeU64 = try RequireU64Field(m, "record_size")
+	if recordSizeU64 != 24u64 && recordSizeU64 != 28u64 && recordSizeU64 != 32u64 {
+		return .Err(MmdbError.New(.InvalidRecordSize, "mmdb: unsupported record_size ${recordSizeU64}"))
+	}
+
+	let ipVersionU64 = try RequireU64Field(m, "ip_version")
+	if ipVersionU64 != 4u64 && ipVersionU64 != 6u64 {
+		return .Err(MmdbError.New(.InvalidIpVersion, "mmdb: unsupported ip_version ${ipVersionU64}"))
+	}
+
+	let majorU64 = try RequireU64Field(m, "binary_format_major_version")
+	if majorU64 != 2u64 {
+		return .Err(MmdbError.New(.InvalidMetadata, "mmdb: unsupported binary_format_major_version ${majorU64}"))
+	}
+
+	let minorU64 = try RequireU64Field(m, "binary_format_minor_version")
+	if minorU64 > 0xFFFFu64 {
+		return .Err(MmdbError.New(.InvalidMetadata, "mmdb: binary_format_minor_version exceeds u16 range"))
+	}
+
+	let buildEpoch = match m.Get("build_epoch") {
+		.Some(v) => match v.AsU64() {
+			.Some(u) => u
+			.None => return .Err(MmdbError.New(.InvalidMetadata, "mmdb: metadata field 'build_epoch' must be unsigned"))
+		}
+		.None => 0u64
+	}
+
+	let databaseType = match m.Get("database_type") {
+		.Some(v) => match v.AsUtf8() {
+			.Some(s) => s
+			.None => return .Err(MmdbError.New(.InvalidMetadata, "mmdb: metadata field 'database_type' must be utf8"))
+		}
+		.None => ""
+	}
+
+	let languages: List[String] = []
+	if let .Some(langVal) = m.Get("languages") {
+		let arr = match langVal.AsArray() {
+			.Some(a) => a
+			.None => return .Err(MmdbError.New(.InvalidMetadata, "mmdb: metadata field 'languages' must be an array"))
+		}
+		for item in arr {
+			match item.AsUtf8() {
+				.Some(s) => languages.Push(s)
+				.None => return .Err(MmdbError.New(.InvalidMetadata, "mmdb: metadata 'languages' entry must be utf8"))
+			}
+		}
+	}
+
+	var description: Map[String, String] = [:]
+	if let .Some(descVal) = m.Get("description") {
+		let descMap = match descVal.AsMap() {
+			.Some(dm) => dm
+			.None => return .Err(MmdbError.New(.InvalidMetadata, "mmdb: metadata field 'description' must be a map"))
+		}
+		for k, v in descMap {
+			match v.AsUtf8() {
+				.Some(s) => {
+					description.Set(k, s)
+				}
+				.None => return .Err(MmdbError.New(.InvalidMetadata, "mmdb: metadata 'description' value must be utf8"))
+			}
+		}
+	}
+
+	.Ok(MmdbMetadata{
+		nodeCount: nodeCountU64 as U32
+		recordSize: recordSizeU64 as U16
+		ipVersion: ipVersionU64 as U16
+		databaseType: databaseType
+		languages: languages
+		binaryFormatMajorVersion: majorU64 as U16
+		binaryFormatMinorVersion: minorU64 as U16
+		buildEpoch: buildEpoch
+		description: description
+	})
+}
