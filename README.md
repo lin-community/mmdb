@@ -1,12 +1,23 @@
 # mmdb
 
-Pure-Lin MaxMind DB (`.mmdb`) v2 GeoIP reader with zero external dependencies.
+English | [简体中文](README.zh-CN.md)
 
-纯 Lin 实现的 MaxMind DB (`.mmdb`) v2 GeoIP 解析器，零外部依赖。
+Pure-Lin MaxMind DB (`.mmdb`) v2 GeoIP reader with zero external dependencies. Requires Lin `>=0.22.0`.
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/mmdb" = "0.1.2"
+```
+
+```bash
+lin fetch
+```
 
 ## Features
 
-- Supports 24-bit, 28-bit, and 32-bit search tree record sizes.
+- Supports 24-bit, 28-bit, and 32-bit search tree record sizes with hoisted record-size dispatch, fixed-pointer tree traversal, stack visited arrays, and unaligned big-endian reads.
 - Supports IPv4 and IPv6 databases, including IPv4 lookups in IPv6 trees via `::ffff:0:0/96` with fallback to `::/96`.
 - Full MMDB data section decoding: `Map`, `Array`, `Utf8`, `Bytes`, `U16`, `U32`, `U64`, `U128` (`hi`/`lo` `U64`), `I32`, `F64`, `F32`, `Bool`.
 - Defensive decoding: pointer cycle detection, max nesting/pointer depth `32`, checked arithmetic, and strict bounds checks returning `.Err(MmdbError)` without panicking on truncated or malformed input.
