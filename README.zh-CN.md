@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-"lin-community/mmdb" = "0.1.2"
+"lin-community/mmdb" = "0.1.4"
 ```
 
 ```bash
@@ -17,7 +17,7 @@ lin fetch
 
 ## 特性
 
-- 支持 24/28/32 位搜索树记录宽度，采用记录宽度分支外提、固定指针树遍历、栈上访问记录数组及非对齐大端读取优化查询热路径。
+- 支持 24/28/32 位搜索树记录宽度，采用记录宽度分支外提的 `@NoGC` 安全切片树遍历、栈上访问记录数组、规范 IPv4 快速解析与零 Map 分配流式 ISO 国家码提取（`LookupIsoCode`）。
 - 支持 IPv4 与 IPv6 数据库，包含通过 `::ffff:0:0/96`（并回退至 `::/96`）在 IPv6 树中查询 IPv4 地址。
 - 完整支持 MMDB 数据区类型解码：`Map`、`Array`、`Utf8`、`Bytes`、`U16`、`U32`、`U64`、`U128`（`hi`/`lo` `U64`）、`I32`、`F64`、`F32`、`Bool`。
 - 防御性解码：指针成环检测、最大嵌套/指针深度 `32`、受检算术与严格边界校验；遇到截断或畸形输入时返回 `.Err(MmdbError)` 而不 panic。
@@ -56,6 +56,15 @@ if let .Some(val) = try reader.LookupRaw(ipBytes) {
   - `Metadata(self) -> MmdbMetadata`
   - `LookupRaw(self, ipBytes: Slice[U8]) -> ?MmdbValue ! MmdbError`
   - `LookupIsoCode(self, ipStr: String) -> ?String ! MmdbError`
+
+## 性能基准
+
+在 Apple Silicon (`aarch64-macos`) 上使用 `Lin 0.22.0-rc.1`（`lin bench . --samples 5 --time 200ms`）实测结果：
+
+| 基准项 | `0.1.3` | `0.1.4` | 加速比 | 内存 / 分配（`0.1.4`） |
+|---|---|---|---|---|
+| `BenchLookupIsoCode32Bit` | `2.5 us`（`1.5 KB / 11a`） | `749.7 ns` | **3.33x** | `16 B / 1a`（堆占用降低 `96x`，分配次数减少 `11x`） |
+| `BenchLookupRaw24Bit` | `2.3 us`（`1.5 KB / 11a`） | `2.0 us` | **1.15x** | `1.5 KB / 11a`（搜索树遍历零 `unsafe`） |
 
 ## 许可证
 

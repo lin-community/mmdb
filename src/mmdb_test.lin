@@ -877,3 +877,62 @@ fun TestCorruptSearchTreeCyclesAndOutOfBoundsRecords(t: ^testing.Test) {
 		.Ok(_) => t.Fail("expected IoError for non-positive maxBytes")
 	}
 }
+
+@Test
+fun TestStreamingIsoCodeFallbacksAndCanonicalIpv4(t: ^testing.Test) {
+	var b = SynthBuilder.New(32, 4)
+
+	// Record 1: country.iso_code is empty "", registered_country.iso_code is "CA", plus sibling noise fields
+	let rec1 = b.data.Len()
+	b.PushControl(7, 3)
+	_ = b.PushUtf8("extra")
+	b.PushControl(11, 2)
+	_ = b.PushBool(true)
+	_ = b.PushUintBE(6, 12345u64, 4)
+	_ = b.PushUtf8("country")
+	b.PushControl(7, 1)
+	_ = b.PushUtf8("iso_code")
+	_ = b.PushUtf8("")
+	_ = b.PushUtf8("registered_country")
+	b.PushControl(7, 1)
+	_ = b.PushUtf8("iso_code")
+	_ = b.PushUtf8("CA")
+
+	// Record 2: represented_country.iso_code only ("AU"), preceded by a non-utf8 iso_code in country
+	let rec2 = b.data.Len()
+	b.PushControl(7, 2)
+	_ = b.PushUtf8("country")
+	b.PushControl(7, 1)
+	_ = b.PushUtf8("iso_code")
+	_ = b.PushUintBE(5, 99u64, 2)
+	_ = b.PushUtf8("represented_country")
+	b.PushControl(7, 1)
+	_ = b.PushUtf8("iso_code")
+	_ = b.PushUtf8("AU")
+
+	// Record 3: non-map leaf (Utf8) -> LookupIsoCode returns .None
+	let rec3 = b.PushUtf8("not-a-map")
+
+	AddPrefix(var b, V4(0u8, 0u8, 0u8, 0u8).AsSlice(), 24, rec1)
+	AddPrefix(var b, V4(10u8, 20u8, 30u8, 0u8).AsSlice(), 24, rec2)
+	AddPrefix(var b, V4(10u8, 20u8, 31u8, 0u8).AsSlice(), 24, rec3)
+
+	let reader = t.AssertOk(Reader.FromBytes(BuildFixed(b).AsSlice()))
+	t.Equal(reader.LookupIsoCode("0.0.0.0"), .Ok(.Some("CA")))
+	t.Equal(reader.LookupIsoCode("10.20.30.40"), .Ok(.Some("AU")))
+	t.Equal(reader.LookupIsoCode("10.20.31.1"), .Ok(.None))
+
+	// Canonical IPv4 edge cases fall back cleanly to net.IpAddr.Parse and fail closed on invalid IPs.
+	match reader.LookupIsoCode("01.2.3.4") {
+		.Err(e) => t.Equal(e.kind, .InvalidIp)
+		.Ok(_) => t.Fail("expected InvalidIp for leading zero octet")
+	}
+	match reader.LookupIsoCode("256.1.1.1") {
+		.Err(e) => t.Equal(e.kind, .InvalidIp)
+		.Ok(_) => t.Fail("expected InvalidIp for >255 octet")
+	}
+	match reader.LookupIsoCode("1.2.3") {
+		.Err(e) => t.Equal(e.kind, .InvalidIp)
+		.Ok(_) => t.Fail("expected InvalidIp for 3-octet IPv4")
+	}
+}

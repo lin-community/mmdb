@@ -88,6 +88,7 @@ pub struct DecodeResult {
 	pub nextOffset: I64
 }
 
+@Inline
 fun ReadU8Checked(data: Slice[U8], offset: I64) -> U8 ! MmdbError {
 	if offset < 0 || offset >= data.Len() {
 		return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: unexpected end of data section"))
@@ -95,6 +96,7 @@ fun ReadU8Checked(data: Slice[U8], offset: I64) -> U8 ! MmdbError {
 	.Ok(data[offset])
 }
 
+@Inline
 fun ReadUintBE(data: Slice[U8], offset: I64, size: I64) -> U64 ! MmdbError {
 	if size < 0 || offset < 0 || offset > data.Len() || size > data.Len() - offset {
 		return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: truncated integer value"))
@@ -131,7 +133,9 @@ fun CopyBytesChecked(data: Slice[U8], offset: I64, size: I64) -> List[U8] ! Mmdb
 	.Ok(out)
 }
 
-fun HasOffsetArr(visited: Array[I64, 33], len: I64, target: I64) -> Bool {
+@Inline
+@NoGC
+fun HasOffsetArr(var visited: Array[I64, 33], len: I64, target: I64) -> Bool {
 	var i: I64 = 0
 	for i < len {
 		if visited[i] == target {
@@ -148,6 +152,7 @@ struct OffsetValue {
 }
 
 /// Reads the payload size encoded in the low 5 bits of `ctrlByte`.
+@Inline
 fun ReadPayloadSize(data: Slice[U8], offset: I64, sizeField: I64) -> OffsetValue ! MmdbError {
 	if sizeField < 29 {
 		return .Ok(OffsetValue{ value: sizeField; nextOffset: offset })
@@ -172,6 +177,7 @@ fun ReadPayloadSize(data: Slice[U8], offset: I64, sizeField: I64) -> OffsetValue
 }
 
 /// Reads the target data-section offset of a pointer control byte.
+@Inline
 fun ReadPointerTarget(data: Slice[U8], offset: I64, ctrlByte: U8) -> OffsetValue ! MmdbError {
 	let pSize = ((ctrlByte >> 3u8) & 0x03u8) as I64
 	let pVal = (ctrlByte & 0x07u8) as I64
@@ -200,6 +206,326 @@ fun ReadPointerTarget(data: Slice[U8], offset: I64, ctrlByte: U8) -> OffsetValue
 	.Ok(OffsetValue{ value: target; nextOffset: offset + 4 })
 }
 
+struct Utf8SliceResult {
+	slice: Slice[U8]
+	nextOffset: I64
+}
+
+/// Resolves a UTF-8 string (following pointer chains with cycle/depth guards) as a zero-copy byte slice.
+fun ResolveUtf8Slice(
+	data: Slice[U8],
+	startOffset: I64,
+	depth: I64,
+	var visited: Array[I64, 33],
+	var visitedLen: I64,
+) -> Utf8SliceResult ! MmdbError {
+	if depth > MAX_DECODE_DEPTH || visitedLen >= 33 {
+		return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
+	}
+	let dataLen = data.Len()
+	if startOffset < 0 || startOffset >= dataLen {
+		return .Err(MmdbError.At(.OutOfBounds, startOffset, "mmdb: decode offset out of bounds"))
+	}
+	if HasOffsetArr(var visited, visitedLen, startOffset) {
+		return .Err(MmdbError.At(.PointerCycle, startOffset, "mmdb: pointer cycle detected"))
+	}
+	let ctrl = data[startOffset]
+	let typeNum = ((ctrl >> 5u8) & 0x07u8) as I64
+	if typeNum == 2 {
+		let sizeField = (ctrl & 0x1Fu8) as I64
+		var off = startOffset + 1
+		var size = sizeField
+		if sizeField >= 29 {
+			let sr = try ReadPayloadSize(data, off, sizeField)
+			size = sr.value
+			off = sr.nextOffset
+		}
+		if size < 0 || size > dataLen - off {
+			return .Err(MmdbError.At(.TruncatedData, off, "mmdb: payload exceeds remaining bytes"))
+		}
+		return .Ok(Utf8SliceResult{ slice: data[off..off + size]; nextOffset: off + size })
+	}
+	if typeNum == 1 {
+		visited[visitedLen] = startOffset
+		visitedLen += 1
+		defer {
+			visitedLen -= 1
+		}
+		let ptrRes = try ReadPointerTarget(data, startOffset + 1, ctrl)
+		let target = ptrRes.value
+		if target < 0 || target >= dataLen {
+			return .Err(MmdbError.At(.OutOfBounds, target, "mmdb: pointer target out of bounds"))
+		}
+		let inner = try ResolveUtf8Slice(data, target, depth + 1, var visited, var visitedLen)
+		return .Ok(Utf8SliceResult{ slice: inner.slice; nextOffset: ptrRes.nextOffset })
+	}
+	.Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: expected utf8 string"))
+}
+
+/// Skips one MMDB value starting at `startOffset` without allocating, validating bounds/depth/cycles.
+fun SkipValueInner(
+	data: Slice[U8],
+	startOffset: I64,
+	depth: I64,
+	var visited: Array[I64, 33],
+	var visitedLen: I64,
+) -> I64 ! MmdbError {
+	if depth > MAX_DECODE_DEPTH || visitedLen >= 33 {
+		return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
+	}
+	let dataLen = data.Len()
+	if startOffset < 0 || startOffset >= dataLen {
+		return .Err(MmdbError.At(.OutOfBounds, startOffset, "mmdb: decode offset out of bounds"))
+	}
+	if HasOffsetArr(var visited, visitedLen, startOffset) {
+		return .Err(MmdbError.At(.PointerCycle, startOffset, "mmdb: pointer cycle detected"))
+	}
+	let ctrl = data[startOffset]
+	var offset = startOffset + 1
+	var typeNum = ((ctrl >> 5u8) & 0x07u8) as I64
+	if typeNum == 1 {
+		let ptrRes = try ReadPointerTarget(data, offset, ctrl)
+		return .Ok(ptrRes.nextOffset)
+	}
+	if typeNum == 0 {
+		let extByte = try ReadU8Checked(data, offset)
+		offset += 1
+		typeNum = 7 + extByte as I64
+	}
+	let sizeField = (ctrl & 0x1Fu8) as I64
+	let sizeRes = try ReadPayloadSize(data, offset, sizeField)
+	let size = sizeRes.value
+	offset = sizeRes.nextOffset
+	if typeNum == 7 {
+		if depth >= MAX_DECODE_DEPTH {
+			return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
+		}
+		if size < 0 || size > (dataLen - offset) / 2 {
+			return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: map size exceeds remaining bytes"))
+		}
+		visited[visitedLen] = startOffset
+		visitedLen += 1
+		defer {
+			visitedLen -= 1
+		}
+		var i: I64 = 0
+		for i < size {
+			offset = try SkipValueInner(data, offset, depth + 1, var visited, var visitedLen)
+			offset = try SkipValueInner(data, offset, depth + 1, var visited, var visitedLen)
+			i += 1
+		}
+		return .Ok(offset)
+	}
+	if typeNum == 11 {
+		if depth >= MAX_DECODE_DEPTH {
+			return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
+		}
+		if size < 0 || size > dataLen - offset {
+			return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: array size exceeds remaining bytes"))
+		}
+		visited[visitedLen] = startOffset
+		visitedLen += 1
+		defer {
+			visitedLen -= 1
+		}
+		var i: I64 = 0
+		for i < size {
+			offset = try SkipValueInner(data, offset, depth + 1, var visited, var visitedLen)
+			i += 1
+		}
+		return .Ok(offset)
+	}
+	if typeNum == 14 {
+		if size != 0 && size != 1 {
+			return .Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: invalid boolean payload size"))
+		}
+		return .Ok(offset)
+	}
+	if size < 0 || size > dataLen - offset {
+		return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: payload exceeds remaining bytes"))
+	}
+	.Ok(offset + size)
+}
+
+/// Extracts `iso_code` from a country sub-map at `startOffset` without allocating any intermediate Maps/Strings.
+fun ExtractIsoFromSubMap(
+	data: Slice[U8],
+	startOffset: I64,
+	depth: I64,
+	var visited: Array[I64, 33],
+	var visitedLen: I64,
+) -> ?String ! MmdbError {
+	if depth > MAX_DECODE_DEPTH || visitedLen >= 33 {
+		return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
+	}
+	let dataLen = data.Len()
+	if startOffset < 0 || startOffset >= dataLen {
+		return .Err(MmdbError.At(.OutOfBounds, startOffset, "mmdb: decode offset out of bounds"))
+	}
+	if HasOffsetArr(var visited, visitedLen, startOffset) {
+		return .Err(MmdbError.At(.PointerCycle, startOffset, "mmdb: pointer cycle detected"))
+	}
+	visited[visitedLen] = startOffset
+	visitedLen += 1
+	defer {
+		visitedLen -= 1
+	}
+
+	let ctrl = data[startOffset]
+	var offset = startOffset + 1
+	var typeNum = ((ctrl >> 5u8) & 0x07u8) as I64
+	if typeNum == 1 {
+		let ptrRes = try ReadPointerTarget(data, offset, ctrl)
+		let target = ptrRes.value
+		if target < 0 || target >= dataLen {
+			return .Err(MmdbError.At(.OutOfBounds, target, "mmdb: pointer target out of bounds"))
+		}
+		return ExtractIsoFromSubMap(data, target, depth + 1, var visited, var visitedLen)
+	}
+	if typeNum == 0 {
+		let extByte = try ReadU8Checked(data, offset)
+		offset += 1
+		typeNum = 7 + extByte as I64
+	}
+	if typeNum != 7 {
+		return .Ok(.None)
+	}
+	if depth >= MAX_DECODE_DEPTH {
+		return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
+	}
+	let sizeRes = try ReadPayloadSize(data, offset, (ctrl & 0x1Fu8) as I64)
+	let size = sizeRes.value
+	offset = sizeRes.nextOffset
+	if size < 0 || size > (dataLen - offset) / 2 {
+		return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: map size exceeds remaining bytes"))
+	}
+	var i: I64 = 0
+	for i < size {
+		let keyRes = try ResolveUtf8Slice(data, offset, depth + 1, var visited, var visitedLen)
+		offset = keyRes.nextOffset
+		if keyRes.slice.Len() == 8 && keyRes.slice == b"iso_code" {
+			let valCtrl = try ReadU8Checked(data, offset)
+			let valType = ((valCtrl >> 5u8) & 0x07u8) as I64
+			if valType == 2 || valType == 1 {
+				match ResolveUtf8Slice(data, offset, depth + 1, var visited, var visitedLen) {
+					.Ok(v) => {
+						if v.slice.Len() > 0 {
+							return .Ok(.Some(String.FromBytes(v.slice)))
+						}
+						offset = v.nextOffset
+					}
+					.Err(e) => {
+						if e.kind == .InvalidDataType {
+							offset = try SkipValueInner(data, offset, depth + 1, var visited, var visitedLen)
+						} else {
+							return .Err(e)
+						}
+					}
+				}
+			} else {
+				offset = try SkipValueInner(data, offset, depth + 1, var visited, var visitedLen)
+			}
+		} else {
+			offset = try SkipValueInner(data, offset, depth + 1, var visited, var visitedLen)
+		}
+		i += 1
+	}
+	.Ok(.None)
+}
+
+/// Zero-map-allocation ISO country code extractor directly from an MMDB data-section record offset.
+/// Checks `country.iso_code`, falling back to `registered_country.iso_code` and `represented_country.iso_code`.
+fun DecodeIsoCodeAt(data: Slice[U8], startOffset: I64) -> ?String ! MmdbError {
+	var visited = Array[I64, 33].Zero()
+	var visitedLen: I64 = 0
+	DecodeIsoCodeInner(data, startOffset, 0, var visited, var visitedLen)
+}
+
+fun DecodeIsoCodeInner(
+	data: Slice[U8],
+	startOffset: I64,
+	depth: I64,
+	var visited: Array[I64, 33],
+	var visitedLen: I64,
+) -> ?String ! MmdbError {
+	if depth > MAX_DECODE_DEPTH || visitedLen >= 33 {
+		return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
+	}
+	let dataLen = data.Len()
+	if startOffset < 0 || startOffset >= dataLen {
+		return .Err(MmdbError.At(.OutOfBounds, startOffset, "mmdb: decode offset out of bounds"))
+	}
+	if HasOffsetArr(var visited, visitedLen, startOffset) {
+		return .Err(MmdbError.At(.PointerCycle, startOffset, "mmdb: pointer cycle detected"))
+	}
+	visited[visitedLen] = startOffset
+	visitedLen += 1
+	defer {
+		visitedLen -= 1
+	}
+
+	let ctrl = data[startOffset]
+	var offset = startOffset + 1
+	var typeNum = ((ctrl >> 5u8) & 0x07u8) as I64
+	if typeNum == 1 {
+		let ptrRes = try ReadPointerTarget(data, offset, ctrl)
+		let target = ptrRes.value
+		if target < 0 || target >= dataLen {
+			return .Err(MmdbError.At(.OutOfBounds, target, "mmdb: pointer target out of bounds"))
+		}
+		return DecodeIsoCodeInner(data, target, depth + 1, var visited, var visitedLen)
+	}
+	if typeNum == 0 {
+		let extByte = try ReadU8Checked(data, offset)
+		offset += 1
+		typeNum = 7 + extByte as I64
+	}
+	if typeNum != 7 {
+		return .Ok(.None)
+	}
+	if depth >= MAX_DECODE_DEPTH {
+		return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
+	}
+	let sizeRes = try ReadPayloadSize(data, offset, (ctrl & 0x1Fu8) as I64)
+	let size = sizeRes.value
+	offset = sizeRes.nextOffset
+	if size < 0 || size > (dataLen - offset) / 2 {
+		return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: map size exceeds remaining bytes"))
+	}
+
+	var regIso: ?String = .None
+	var repIso: ?String = .None
+	var i: I64 = 0
+	for i < size {
+		let keyRes = try ResolveUtf8Slice(data, offset, depth + 1, var visited, var visitedLen)
+		offset = keyRes.nextOffset
+		let klen = keyRes.slice.Len()
+		if klen == 7 && keyRes.slice == b"country" {
+			if let .Some(code) = try ExtractIsoFromSubMap(data, offset, depth + 1, var visited, var visitedLen) {
+				return .Ok(.Some(code))
+			}
+			offset = try SkipValueInner(data, offset, depth + 1, var visited, var visitedLen)
+		} else if klen == 18 && keyRes.slice == b"registered_country" {
+			if regIso.IsNone() {
+				regIso = try ExtractIsoFromSubMap(data, offset, depth + 1, var visited, var visitedLen)
+			}
+			offset = try SkipValueInner(data, offset, depth + 1, var visited, var visitedLen)
+		} else if klen == 19 && keyRes.slice == b"represented_country" {
+			if repIso.IsNone() {
+				repIso = try ExtractIsoFromSubMap(data, offset, depth + 1, var visited, var visitedLen)
+			}
+			offset = try SkipValueInner(data, offset, depth + 1, var visited, var visitedLen)
+		} else {
+			offset = try SkipValueInner(data, offset, depth + 1, var visited, var visitedLen)
+		}
+		i += 1
+	}
+	if regIso.IsSome() {
+		return .Ok(regIso)
+	}
+	.Ok(repIso)
+}
+
 fun DecodeInner(
 	data: Slice[U8],
 	startOffset: I64,
@@ -210,10 +536,11 @@ fun DecodeInner(
 	if depth > MAX_DECODE_DEPTH || visitedLen >= 33 {
 		return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
 	}
-	if startOffset < 0 || startOffset >= data.Len() {
+	let dataLen = data.Len()
+	if startOffset < 0 || startOffset >= dataLen {
 		return .Err(MmdbError.At(.OutOfBounds, startOffset, "mmdb: decode offset out of bounds"))
 	}
-	if HasOffsetArr(visited, visitedLen, startOffset) {
+	if HasOffsetArr(var visited, visitedLen, startOffset) {
 		return .Err(MmdbError.At(.PointerCycle, startOffset, "mmdb: pointer cycle detected"))
 	}
 	visited[visitedLen] = startOffset
@@ -223,7 +550,7 @@ fun DecodeInner(
 	}
 
 	var offset = startOffset
-	let ctrl = try ReadU8Checked(data, offset)
+	let ctrl = data[offset]
 	offset += 1
 
 	var typeNum = ((ctrl >> 5u8) & 0x07u8) as I64
@@ -231,7 +558,7 @@ fun DecodeInner(
 		let ptrRes = try ReadPointerTarget(data, offset, ctrl)
 		let target = ptrRes.value
 		let afterPtr = ptrRes.nextOffset
-		if target < 0 || target >= data.Len() {
+		if target < 0 || target >= dataLen {
 			return .Err(MmdbError.At(.OutOfBounds, target, "mmdb: pointer target out of bounds"))
 		}
 		let res = try DecodeInner(data, target, depth + 1, var visited, var visitedLen)
@@ -254,18 +581,36 @@ fun DecodeInner(
 		if depth >= MAX_DECODE_DEPTH {
 			return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
 		}
-		let remaining = data.Len() - offset
+		let remaining = dataLen - offset
 		if size < 0 || size > remaining / 2 {
 			return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: map size exceeds remaining bytes"))
 		}
 		let out: Map[String, MmdbValue] = [:]
 		var i: I64 = 0
 		for i < size {
-			let keyRes = try DecodeInner(data, offset, depth + 1, var visited, var visitedLen)
-			offset = keyRes.nextOffset
-			let keyStr = match keyRes.value {
-				.Utf8(s) => s
-				_ => return .Err(MmdbError.At(.InvalidDataType, offset, "mmdb: map key must be utf8 string"))
+			// Fast path for direct non-pointer short UTF-8 map keys (avoids recursive DecodeInner + enum wrap).
+			var keyStr = ""
+			if offset < dataLen {
+				let kCtrl = data[offset]
+				if ((kCtrl >> 5u8) & 0x07u8) == 2u8 && (kCtrl & 0x1Fu8) < 29u8 {
+					let kLen = (kCtrl & 0x1Fu8) as I64
+					let kStart = offset + 1
+					if kLen <= dataLen - kStart {
+						keyStr = String.FromBytes(data[kStart..kStart + kLen])
+						offset = kStart + kLen
+					} else {
+						return .Err(MmdbError.At(.TruncatedData, kStart, "mmdb: payload exceeds remaining bytes"))
+					}
+				} else {
+					let keyRes = try DecodeInner(data, offset, depth + 1, var visited, var visitedLen)
+					offset = keyRes.nextOffset
+					keyStr = match keyRes.value {
+						.Utf8(s) => s
+						_ => return .Err(MmdbError.At(.InvalidDataType, offset, "mmdb: map key must be utf8 string"))
+					}
+				}
+			} else {
+				return .Err(MmdbError.At(.OutOfBounds, offset, "mmdb: decode offset out of bounds"))
 			}
 			let valRes = try DecodeInner(data, offset, depth + 1, var visited, var visitedLen)
 			offset = valRes.nextOffset
@@ -280,11 +625,11 @@ fun DecodeInner(
 		if depth >= MAX_DECODE_DEPTH {
 			return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
 		}
-		let remaining = data.Len() - offset
+		let remaining = dataLen - offset
 		if size < 0 || size > remaining {
 			return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: array size exceeds remaining bytes"))
 		}
-		let out: List[MmdbValue] = []
+		let out = List[MmdbValue].WithCapacity(size)
 		var i: I64 = 0
 		for i < size {
 			let elemRes = try DecodeInner(data, offset, depth + 1, var visited, var visitedLen)
@@ -306,7 +651,7 @@ fun DecodeInner(
 		return .Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: invalid boolean payload size"))
 	}
 
-	if size < 0 || size > data.Len() - offset {
+	if size < 0 || size > dataLen - offset {
 		return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: payload exceeds remaining bytes"))
 	}
 

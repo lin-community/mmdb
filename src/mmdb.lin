@@ -21,6 +21,143 @@ fun CopySliceToList(data: Slice[U8]) -> List[U8] {
 	out
 }
 
+/// Hoisted safe `@NoGC` 24-bit search tree traversal (`0 unsafe`).
+/// Returns `>= nodeCount` for leaf record, `nodeCount` for not-found, `-1` for corrupt exhaustion, `-2` for OOB.
+@NoGC
+fun TraverseTree24(tree: Slice[U8], nodeCount: I64, ipBytes: Slice[U8]) -> I64 {
+	if nodeCount <= 0 || tree.Len() < nodeCount * 6 {
+		return -2
+	}
+	let byteLen = ipBytes.Len()
+	var node: I64 = 0
+	var bi: I64 = 0
+	for bi < byteLen {
+		let cur = ipBytes[bi]
+		var mask: U8 = 0x80u8
+		for mask != 0u8 {
+			let base = node * 6
+			let off = if (cur & mask) == 0u8 { base } else { base + 3 }
+			let rec = ((tree[off] as I64) << 16) | ((tree[off + 1] as I64) << 8) | (tree[off + 2] as I64)
+			if rec < nodeCount {
+				node = rec
+			} else {
+				return rec
+			}
+			mask = mask >> 1u8
+		}
+		bi += 1
+	}
+	-1
+}
+
+/// Hoisted safe `@NoGC` 28-bit search tree traversal (`0 unsafe`).
+@NoGC
+fun TraverseTree28(tree: Slice[U8], nodeCount: I64, ipBytes: Slice[U8]) -> I64 {
+	if nodeCount <= 0 || tree.Len() < nodeCount * 7 {
+		return -2
+	}
+	let byteLen = ipBytes.Len()
+	var node: I64 = 0
+	var bi: I64 = 0
+	for bi < byteLen {
+		let cur = ipBytes[bi]
+		var mask: U8 = 0x80u8
+		for mask != 0u8 {
+			let base = node * 7
+			let middle = tree[base + 3] as I64
+			let rec = if (cur & mask) == 0u8 {
+				(((middle >> 4) & 0x0F) << 24) | ((tree[base] as I64) << 16) |
+					((tree[base + 1] as I64) << 8) | (tree[base + 2] as I64)
+			} else {
+				((middle & 0x0F) << 24) | ((tree[base + 4] as I64) << 16) |
+					((tree[base + 5] as I64) << 8) | (tree[base + 6] as I64)
+			}
+			if rec < nodeCount {
+				node = rec
+			} else {
+				return rec
+			}
+			mask = mask >> 1u8
+		}
+		bi += 1
+	}
+	-1
+}
+
+/// Hoisted safe `@NoGC` 32-bit search tree traversal (`0 unsafe`).
+@NoGC
+fun TraverseTree32(tree: Slice[U8], nodeCount: I64, ipBytes: Slice[U8]) -> I64 {
+	if nodeCount <= 0 || tree.Len() < (nodeCount << 3) {
+		return -2
+	}
+	let byteLen = ipBytes.Len()
+	var node: I64 = 0
+	var bi: I64 = 0
+	for bi < byteLen {
+		let cur = ipBytes[bi]
+		var mask: U8 = 0x80u8
+		for mask != 0u8 {
+			let base = node << 3
+			let off = if (cur & mask) == 0u8 { base } else { base + 4 }
+			let rec = ((tree[off] as I64) << 24) | ((tree[off + 1] as I64) << 16) |
+				((tree[off + 2] as I64) << 8) | (tree[off + 3] as I64)
+			if rec < nodeCount {
+				node = rec
+			} else {
+				return rec
+			}
+			mask = mask >> 1u8
+		}
+		bi += 1
+	}
+	-1
+}
+
+/// Strict zero-alloc canonical IPv4 dotted-quad parser (`a.b.c.d`, `0..255`, no leading zeros).
+@NoGC
+fun TryParseIpv4Canonical(s: Slice[U8], var out: Array[U8, 4]) -> Bool {
+	let n = s.Len()
+	if n < 7 || n > 15 {
+		return false
+	}
+	var octetIdx: I64 = 0
+	var pos: I64 = 0
+	for octetIdx < 4 {
+		if pos >= n {
+			return false
+		}
+		let first = s[pos]
+		if first < b'0' || first > b'9' {
+			return false
+		}
+		var val = (first - b'0') as I64
+		pos += 1
+		if pos < n && s[pos] >= b'0' && s[pos] <= b'9' {
+			if first == b'0' {
+				return false
+			}
+			val = val * 10 + (s[pos] - b'0') as I64
+			pos += 1
+			if pos < n && s[pos] >= b'0' && s[pos] <= b'9' {
+				val = val * 10 + (s[pos] - b'0') as I64
+				pos += 1
+			}
+		}
+		if val > 255 {
+			return false
+		}
+		out[octetIdx] = val as U8
+		if octetIdx < 3 {
+			if pos >= n || s[pos] != b'.' {
+				return false
+			}
+			pos += 1
+		}
+		octetIdx += 1
+	}
+	pos == n
+}
+
 def Reader {
 	/// Parses and validates an MMDB database from raw bytes, rejecting inputs larger than `maxBytes`.
 	pub fun FromBytesWithMaxBytes(data: Slice[U8], maxBytes: I64) -> Reader ! MmdbError {
@@ -74,123 +211,27 @@ def Reader {
 		self.metadata
 	}
 
-	fun LookupExact(self, ipBytes: Slice[U8]) -> ?MmdbValue ! MmdbError {
-		let nodeCount = self.metadata.nodeCount as I64
-		if nodeCount == 0 {
-			return .Ok(.None)
-		}
-		let rs = self.metadata.recordSize
-		if rs != 24u16 && rs != 28u16 && rs != 32u16 {
-			return .Err(MmdbError.New(.InvalidRecordSize, "mmdb: unsupported record size ${rs}"))
-		}
-		let nodeByteSize = self.nodeByteSize
-		let treeSize = self.treeSize
-		let byteLen = ipBytes.Len()
-		var node: I64 = 0
-		var foundRec: I64 = -1
-		let buf = self.buf
-		fixed (buf) {
-			// SAFETY: `node` is checked `0 <= node < nodeCount` and `treeSize == nodeCount * nodeByteSize <= buf.Len()`
-			// was verified in `FromBytes` without overflow, so every record read stays strictly inside `[0, treeSize)`.
-			unsafe {
-				let p = buf.AsPtr() as *U8
-				var bi: I64 = 0
-				for bi < byteLen {
-					let cur = ipBytes[bi]
-					var shift: I64 = 7
-					for shift >= 0 {
-						if node < 0 || node >= nodeCount {
-							return .Err(MmdbError.At(.OutOfBounds, node * nodeByteSize, "mmdb: tree node out of bounds"))
-						}
-						let base = node * nodeByteSize
-						if treeSize - base < nodeByteSize {
-							return .Err(MmdbError.At(.OutOfBounds, base, "mmdb: tree node out of bounds"))
-						}
-						let bit = ((cur >> (shift as U8)) & 1u8) as I64
-						var rec: I64 = 0
-						if rs == 24u16 {
-							let off = if bit == 0 { base } else { base + 3 }
-							rec = ((p[off] as I64) << 16) | ((p[off + 1] as I64) << 8) | (p[off + 2] as I64)
-						} else if rs == 28u16 {
-							let middle = p[base + 3] as I64
-							if bit == 0 {
-								rec = (((middle >> 4) & 0x0F) << 24) | ((p[base] as I64) << 16) |
-									((p[base + 1] as I64) << 8) | (p[base + 2] as I64)
-							} else {
-								rec = ((middle & 0x0F) << 24) | ((p[base + 4] as I64) << 16) |
-									((p[base + 5] as I64) << 8) | (p[base + 6] as I64)
-							}
-						} else {
-							let off = if bit == 0 { base } else { base + 4 }
-							rec = ((p[off] as I64) << 24) | ((p[off + 1] as I64) << 16) |
-								((p[off + 2] as I64) << 8) | (p[off + 3] as I64)
-						}
-						if rec < nodeCount {
-							node = rec
-						} else if rec == nodeCount {
-							return .Ok(.None)
-						} else {
-							foundRec = rec
-							bi = byteLen
-							break
-						}
-						shift -= 1
-					}
-					bi += 1
-				}
-			}
-		}
-		if foundRec >= 0 {
-			let dataOffset = foundRec - nodeCount - DATA_SECTION_SEPARATOR_SIZE
-			let dataLen = self.dataSectionEnd - self.dataSectionStart
-			if dataOffset < 0 || dataOffset >= dataLen {
-				return .Err(MmdbError.At(.OutOfBounds, dataOffset, "mmdb: record points outside data section"))
-			}
-			let dataSlice = self.buf.AsSlice()[self.dataSectionStart..self.dataSectionEnd]
-			let decoded = try DecodeValue(dataSlice, dataOffset)
-			return .Ok(.Some(decoded.value))
-		}
-		.Err(MmdbError.New(.CorruptTree, "mmdb: search tree exhausted without reaching a record"))
-	}
-
 	/// Looks up raw network-order IP bytes (4 bytes for IPv4 or 16 bytes for IPv6).
 	///
 	/// For 4-byte IPv4 lookups against an IPv6 database, searches `::ffff:0:0/96` first
 	/// and falls back to `::/96` if no record is found.
 	pub fun LookupRaw(self, ipBytes: Slice[U8]) -> ?MmdbValue ! MmdbError {
-		let n = ipBytes.Len()
-		if n != 4 && n != 16 {
-			return .Err(MmdbError.New(.InvalidIp, "mmdb: IP address must be 4 or 16 bytes"))
+		let dataOffset = try ResolveDataOffsetParts(
+			self.buf.AsSlice(),
+			self.treeSize,
+			self.dataSectionStart,
+			self.dataSectionEnd,
+			self.metadata.nodeCount as I64,
+			self.metadata.recordSize,
+			self.metadata.ipVersion,
+			ipBytes,
+		)
+		if dataOffset < 0 {
+			return .Ok(.None)
 		}
-		if self.metadata.ipVersion == 4u16 {
-			if n != 4 {
-				return .Err(MmdbError.New(.InvalidIp, "mmdb: cannot look up 16-byte IPv6 address in IPv4 database"))
-			}
-			return self.LookupExact(ipBytes)
-		}
-		if n == 16 {
-			return self.LookupExact(ipBytes)
-		}
-		// IPv4 lookup in an IPv6 tree: try ::ffff:0:0/96 first, then ::/96.
-		var mapped = Array[U8, 16].Zero()
-		mapped[10] = 0xFFu8
-		mapped[11] = 0xFFu8
-		mapped[12] = ipBytes[0]
-		mapped[13] = ipBytes[1]
-		mapped[14] = ipBytes[2]
-		mapped[15] = ipBytes[3]
-		let mappedRes = try self.LookupExact(mapped.AsSlice())
-		match mappedRes {
-			.Some(v) => .Ok(.Some(v))
-			.None => {
-				var compat = Array[U8, 16].Zero()
-				compat[12] = ipBytes[0]
-				compat[13] = ipBytes[1]
-				compat[14] = ipBytes[2]
-				compat[15] = ipBytes[3]
-				self.LookupExact(compat.AsSlice())
-			}
-		}
+		let dataSlice = self.buf.AsSlice()[self.dataSectionStart..self.dataSectionEnd]
+		let decoded = try DecodeValue(dataSlice, dataOffset)
+		.Ok(.Some(decoded.value))
 	}
 
 	/// Parses an IPv4 or IPv6 literal string and returns its ISO country code, if present.
@@ -198,38 +239,143 @@ def Reader {
 	/// Checks `country.iso_code`, falling back to `registered_country.iso_code` and
 	/// `represented_country.iso_code`.
 	pub fun LookupIsoCode(self, ipStr: String) -> ?String ! MmdbError {
-		let parsed = match net.IpAddr.Parse(ipStr) {
-			.Some(ip) => ip
-			.None => return .Err(MmdbError.New(.InvalidIp, "mmdb: invalid IP string '${ipStr}'"))
+		let bufSlice = self.buf.AsSlice()
+		let nodeCount = self.metadata.nodeCount as I64
+		let rs = self.metadata.recordSize
+		let ipVer = self.metadata.ipVersion
+		var v4 = Array[U8, 4].Zero()
+		let dataOffset = if TryParseIpv4Canonical(ipStr.Bytes(), var v4) {
+			try ResolveDataOffsetParts(
+				bufSlice,
+				self.treeSize,
+				self.dataSectionStart,
+				self.dataSectionEnd,
+				nodeCount,
+				rs,
+				ipVer,
+				v4.AsSlice(),
+			)
+		} else {
+			let parsed = match net.IpAddr.Parse(ipStr) {
+				.Some(ip) => ip
+				.None => return .Err(MmdbError.New(.InvalidIp, "mmdb: invalid IP string '${ipStr}'"))
+			}
+			match parsed {
+				.V4(octs) => try ResolveDataOffsetParts(
+					bufSlice,
+					self.treeSize,
+					self.dataSectionStart,
+					self.dataSectionEnd,
+					nodeCount,
+					rs,
+					ipVer,
+					octs.AsSlice(),
+				)
+				.V6(octs) => try ResolveDataOffsetParts(
+					bufSlice,
+					self.treeSize,
+					self.dataSectionStart,
+					self.dataSectionEnd,
+					nodeCount,
+					rs,
+					ipVer,
+					octs.AsSlice(),
+				)
+			}
 		}
-		let found = match parsed {
-			.V4(octs) => try self.LookupRaw(octs.AsSlice())
-			.V6(octs) => try self.LookupRaw(octs.AsSlice())
+		if dataOffset < 0 {
+			return .Ok(.None)
 		}
-		let root = match found {
-			.Some(v) => v
-			.None => return .Ok(.None)
-		}
-		if let .Some(code) = ExtractIsoFromField(root, "country") {
-			return .Ok(.Some(code))
-		}
-		if let .Some(code) = ExtractIsoFromField(root, "registered_country") {
-			return .Ok(.Some(code))
-		}
-		if let .Some(code) = ExtractIsoFromField(root, "represented_country") {
-			return .Ok(.Some(code))
-		}
-		.Ok(.None)
+		let dataSlice = bufSlice[self.dataSectionStart..self.dataSectionEnd]
+		DecodeIsoCodeAt(dataSlice, dataOffset)
 	}
 }
 
-fun ExtractIsoFromField(root: MmdbValue, field: String) -> ?String {
-	let sub = match root.Get(field) {
-		.Some(v) => v
-		.None => return .None
+@Inline
+fun LookupDataOffsetParts(
+	bufSlice: Slice[U8],
+	treeSize: I64,
+	dataSectionStart: I64,
+	dataSectionEnd: I64,
+	nodeCount: I64,
+	rs: U16,
+	ipBytes: Slice[U8],
+) -> I64 ! MmdbError {
+	if nodeCount == 0 {
+		return .Ok(-1)
 	}
-	match sub.GetUtf8("iso_code") {
-		.Some(code) => if code.Len() > 0 { .Some(code) } else { .None }
-		.None => .None
+	let tree = bufSlice[0..treeSize]
+	let rec = if rs == 24u16 {
+		TraverseTree24(tree, nodeCount, ipBytes)
+	} else if rs == 28u16 {
+		TraverseTree28(tree, nodeCount, ipBytes)
+	} else if rs == 32u16 {
+		TraverseTree32(tree, nodeCount, ipBytes)
+	} else {
+		return .Err(MmdbError.New(.InvalidRecordSize, "mmdb: unsupported record size ${rs}"))
 	}
+	if rec == nodeCount {
+		return .Ok(-1)
+	}
+	if rec == -2 {
+		return .Err(MmdbError.At(.OutOfBounds, 0, "mmdb: tree node out of bounds"))
+	}
+	if rec < 0 {
+		return .Err(MmdbError.New(.CorruptTree, "mmdb: search tree exhausted without reaching a record"))
+	}
+	let dataOffset = rec - nodeCount - DATA_SECTION_SEPARATOR_SIZE
+	let dataLen = dataSectionEnd - dataSectionStart
+	if dataOffset < 0 || dataOffset >= dataLen {
+		return .Err(MmdbError.At(.OutOfBounds, dataOffset, "mmdb: record points outside data section"))
+	}
+	.Ok(dataOffset)
+}
+
+@Inline
+fun ResolveDataOffsetParts(
+	bufSlice: Slice[U8],
+	treeSize: I64,
+	dataSectionStart: I64,
+	dataSectionEnd: I64,
+	nodeCount: I64,
+	rs: U16,
+	ipVersion: U16,
+	ipBytes: Slice[U8],
+) -> I64 ! MmdbError {
+	let n = ipBytes.Len()
+	if n != 4 && n != 16 {
+		return .Err(MmdbError.New(.InvalidIp, "mmdb: IP address must be 4 or 16 bytes"))
+	}
+	if ipVersion == 4u16 {
+		if n != 4 {
+			return .Err(MmdbError.New(.InvalidIp, "mmdb: cannot look up 16-byte IPv6 address in IPv4 database"))
+		}
+		return LookupDataOffsetParts(bufSlice, treeSize, dataSectionStart, dataSectionEnd, nodeCount, rs, ipBytes)
+	}
+	if n == 16 {
+		return LookupDataOffsetParts(bufSlice, treeSize, dataSectionStart, dataSectionEnd, nodeCount, rs, ipBytes)
+	}
+	// IPv4 lookup in an IPv6 tree: try ::ffff:0:0/96 first, then ::/96.
+	var mapped = Array[U8, 16].Zero()
+	mapped[10] = 0xFFu8
+	mapped[11] = 0xFFu8
+	mapped[12] = ipBytes[0]
+	mapped[13] = ipBytes[1]
+	mapped[14] = ipBytes[2]
+	mapped[15] = ipBytes[3]
+	let mappedOff = try LookupDataOffsetParts(
+		bufSlice,
+		treeSize,
+		dataSectionStart,
+		dataSectionEnd,
+		nodeCount,
+		rs,
+		mapped.AsSlice(),
+	)
+	if mappedOff >= 0 {
+		return .Ok(mappedOff)
+	}
+	mapped[10] = 0u8
+	mapped[11] = 0u8
+	LookupDataOffsetParts(bufSlice, treeSize, dataSectionStart, dataSectionEnd, nodeCount, rs, mapped.AsSlice())
 }
