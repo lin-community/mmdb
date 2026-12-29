@@ -22,6 +22,17 @@ fun CopySliceToList(data: Slice[U8]) -> List[U8] {
 }
 
 def Reader {
+	/// Parses and validates an MMDB database from raw bytes, rejecting inputs larger than `maxBytes`.
+	pub fun FromBytesWithMaxBytes(data: Slice[U8], maxBytes: I64) -> Reader ! MmdbError {
+		if maxBytes <= 0 {
+			return .Err(MmdbError.New(.IoError, "mmdb: maxBytes must be positive"))
+		}
+		if data.Len() > maxBytes {
+			return .Err(MmdbError.New(.IoError, "mmdb: buffer size (${data.Len()} bytes) exceeds limit (${maxBytes} bytes)"))
+		}
+		Reader.FromBytes(data)
+	}
+
 	/// Parses and validates an MMDB database from raw bytes.
 	///
 	/// Copies `data` into an owned buffer so the returned `Reader` has no dangling references.
@@ -77,10 +88,10 @@ def Reader {
 		let byteLen = ipBytes.Len()
 		var node: I64 = 0
 		var foundRec: I64 = -1
-		// SAFETY: `node` is checked `0 <= node < nodeCount` and `treeSize == nodeCount * nodeByteSize <= buf.Len()`
-		// was verified in `FromBytes` without overflow, so every record read stays strictly inside `[0, treeSize)`.
 		let buf = self.buf
 		fixed (buf) {
+			// SAFETY: `node` is checked `0 <= node < nodeCount` and `treeSize == nodeCount * nodeByteSize <= buf.Len()`
+			// was verified in `FromBytes` without overflow, so every record read stays strictly inside `[0, treeSize)`.
 			unsafe {
 				let p = buf.AsPtr() as *U8
 				var bi: I64 = 0

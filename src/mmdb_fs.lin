@@ -4,13 +4,74 @@
 
 import std.fs
 
+/// Default maximum `.mmdb` file size accepted by `Reader.Open` (512 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: I64 = 536870912
+
+const READ_CHUNK_BYTES: I64 = 65536
+const MAX_INIT_CAP_BYTES: I64 = 1048576
+
 def Reader {
-	/// Opens and parses an MMDB database file from disk.
+	/// Opens and parses an MMDB database file from disk, enforcing `DEFAULT_MAX_FILE_BYTES`.
 	@When(BuildTarget.HAS_FS)
 	pub fun Open(path: String) -> Reader ! MmdbError {
-		let bytes = match fs.ReadBytes(path) {
-			.Ok(b) => b
+		Reader.OpenWithMaxBytes(path, DEFAULT_MAX_FILE_BYTES)
+	}
+
+	/// Opens and parses an MMDB database file from disk, failing closed if the file exceeds
+	/// `maxBytes` (checked both via `fs.Stat` and during bounded streaming reads).
+	@When(BuildTarget.HAS_FS)
+	pub fun OpenWithMaxBytes(path: String, maxBytes: I64) -> Reader ! MmdbError {
+		if maxBytes <= 0 {
+			return .Err(MmdbError.New(.IoError, "mmdb: maxBytes must be positive"))
+		}
+		let meta = match fs.Stat(path) {
+			.Ok(m) => m
+			.Err(e) => return .Err(MmdbError.New(.IoError, "mmdb: failed to stat '${path}': ${e}"))
+		}
+		if meta.isDir {
+			return .Err(MmdbError.New(.IoError, "mmdb: path '${path}' is a directory"))
+		}
+		if meta.size > maxBytes {
+			return .Err(MmdbError.New(.IoError, "mmdb: file '${path}' size (${meta.size} bytes) exceeds limit (${maxBytes} bytes)"))
+		}
+
+		var f = match fs.File.Open(path) {
+			.Ok(handle) => handle
 			.Err(e) => return .Err(MmdbError.New(.IoError, "mmdb: failed to open '${path}': ${e}"))
+		}
+		defer f.Close()
+
+		var initCap = if meta.size > 0 { meta.size } else { 4096 }
+		if initCap > maxBytes {
+			initCap = maxBytes
+		}
+		if initCap > MAX_INIT_CAP_BYTES {
+			initCap = MAX_INIT_CAP_BYTES
+		}
+		let bytes = List[U8].WithCapacity(initCap)
+		for true {
+			let remaining = maxBytes - bytes.Len()
+			let want = if remaining + 1 < READ_CHUNK_BYTES {
+				remaining + 1
+			} else {
+				READ_CHUNK_BYTES
+			}
+			match f.Read(bytes, want) {
+				.Ok(n) => {
+					if n == 0 {
+						break
+					}
+					if bytes.Len() > maxBytes {
+						return .Err(MmdbError.New(.IoError, "mmdb: file '${path}' exceeds limit (${maxBytes} bytes)"))
+					}
+				}
+				.Err(e) => {
+					if e.kind == .Interrupted {
+						continue
+					}
+					return .Err(MmdbError.New(.IoError, "mmdb: failed to read '${path}': ${e}"))
+				}
+			}
 		}
 		Reader.FromBytes(bytes.AsSlice())
 	}

@@ -2,7 +2,6 @@
 
 import core.mem
 import std.fs
-import std.os
 import std.testing
 
 // ---------------------------------------------------------------------------
@@ -757,22 +756,14 @@ fun TestOpenFromFile(t: ^testing.Test) {
 	AddPrefix(var b, V4(51u8, 10u8, 0u8, 0u8).AsSlice(), 16, gb)
 	let raw = BuildFixed(b)
 
-	let tmpDir = os.TempDir()
-	let sep = if tmpDir.EndsWith("/") || tmpDir.EndsWith("\\") {
-		""
-	} else {
-		"/"
-	}
-	let tmpPath = tmpDir + sep + "lin-mmdb-synthetic-test.mmdb"
+	let tmpDir = t.TempDir()
+	let tmpPath = tmpDir + "/lin-mmdb-synthetic-test.mmdb"
 	match fs.WriteBytes(tmpPath, raw.AsSlice()) {
 		.Ok(_) => .()
 		.Err(e) => {
 			t.Fail("WriteBytes failed: ${e}")
 			return
 		}
-	}
-	defer {
-		_ = fs.Remove(tmpPath)
 	}
 
 	let reader = match Reader.Open(tmpPath) {
@@ -784,8 +775,105 @@ fun TestOpenFromFile(t: ^testing.Test) {
 	}
 	t.Equal(reader.LookupIsoCode("51.10.20.30"), .Ok(.Some("GB")))
 
-	match Reader.Open(tmpDir + sep + "lin-mmdb-does-not-exist-987654.mmdb") {
+	// Exact file-size cap succeeds; cap of size - 1 fails closed.
+	let exact = match Reader.OpenWithMaxBytes(tmpPath, raw.Len()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Reader.OpenWithMaxBytes at exact size failed: ${e}")
+			return
+		}
+	}
+	t.Equal(exact.LookupIsoCode("51.10.20.30"), .Ok(.Some("GB")))
+
+	match Reader.OpenWithMaxBytes(tmpPath, raw.Len() - 1) {
+		.Err(e) => t.Equal(e.kind, .IoError)
+		.Ok(_) => t.Fail("expected IoError when file exceeds maxBytes")
+	}
+
+	match Reader.OpenWithMaxBytes(tmpPath, 0) {
+		.Err(e) => t.Equal(e.kind, .IoError)
+		.Ok(_) => t.Fail("expected IoError for non-positive maxBytes")
+	}
+
+	match Reader.OpenWithMaxBytes(tmpDir, DEFAULT_MAX_FILE_BYTES) {
+		.Err(e) => t.Equal(e.kind, .IoError)
+		.Ok(_) => t.Fail("expected IoError when path is a directory")
+	}
+
+	match Reader.Open(tmpDir + "/lin-mmdb-does-not-exist-987654.mmdb") {
 		.Err(e) => t.Equal(e.kind, .IoError)
 		.Ok(_) => t.Fail("expected IoError for missing file")
+	}
+}
+
+@Test
+fun TestCorruptSearchTreeCyclesAndOutOfBoundsRecords(t: ^testing.Test) {
+	// 1. Self-loop at root node (node 0 -> node 0 on both 0 and 1 bits) exhausts all IP bits -> CorruptTree
+	let selfLoop = SynthBuilder.New(24, 4)
+	selfLoop.nodes[0] = SynthNode{ left: 0; right: 0 }
+	let selfLoopReader = t.AssertOk(Reader.FromBytes(BuildFixed(selfLoop).AsSlice()))
+	match selfLoopReader.LookupIsoCode("1.2.3.4") {
+		.Err(e) => t.Equal(e.kind, .CorruptTree)
+		.Ok(_) => t.Fail("expected CorruptTree for self-loop root node")
+	}
+
+	// 2. Two-node mutual cycle (node 0 -> node 1 -> node 0) in 28-bit IPv6 tree -> CorruptTree
+	let cycle2 = SynthBuilder.New(28, 6)
+	cycle2.nodes.Push(SynthNode{ left: 0; right: 0 })
+	cycle2.nodes[0] = SynthNode{ left: 1; right: 1 }
+	let cycle2Reader = t.AssertOk(Reader.FromBytes(BuildFixed(cycle2).AsSlice()))
+	match cycle2Reader.LookupIsoCode("2001:db8::1") {
+		.Err(e) => t.Equal(e.kind, .CorruptTree)
+		.Ok(_) => t.Fail("expected CorruptTree for 2-node search tree cycle")
+	}
+
+	// 3. Record pointing inside the 16-byte separator (nodeCount < rec < nodeCount + 16) -> OutOfBounds
+	var sepRec = SynthBuilder.New(24, 4)
+	_ = sepRec.PushCountryMap("US")
+	// BuildFixed encodes negative data offsets as `nodeCount + 16 + (-rec - 2)`; directly patch node 0 after build.
+	let sepRaw = BuildFixed(sepRec)
+	// nodeCount = 1 => record value 2 lands at dataOffset = 2 - 1 - 16 = -15 (inside separator)
+	sepRaw[0] = 0u8
+	sepRaw[1] = 0u8
+	sepRaw[2] = 2u8
+	let sepReader = t.AssertOk(Reader.FromBytes(sepRaw.AsSlice()))
+	match sepReader.LookupIsoCode("0.0.0.1") {
+		.Err(e) => t.Equal(e.kind, .OutOfBounds)
+		.Ok(_) => t.Fail("expected OutOfBounds for record pointing into separator")
+	}
+
+	// 4. Record pointing past end of data section -> OutOfBounds
+	let oobRaw = BuildFixed(sepRec)
+	oobRaw[0] = 0x7Fu8
+	oobRaw[1] = 0xFFu8
+	oobRaw[2] = 0xFFu8
+	let oobReader = t.AssertOk(Reader.FromBytes(oobRaw.AsSlice()))
+	match oobReader.LookupIsoCode("0.0.0.1") {
+		.Err(e) => t.Equal(e.kind, .OutOfBounds)
+		.Ok(_) => t.Fail("expected OutOfBounds for record past data section")
+	}
+
+	// 5. End-to-end Lookup hitting a pointer loop inside the data section -> PointerCycle
+	var ptrLoop = SynthBuilder.New(32, 4)
+	let loopOff = ptrLoop.data.Len()
+	// Pointer control byte 0x20, 0x00 points to offset 0 (which is loopOff == 0 -> direct self-cycle)
+	ptrLoop.PushU8(0x20u8)
+	ptrLoop.PushU8(0x00u8)
+	AddPrefix(var ptrLoop, V4(10u8, 0u8, 0u8, 0u8).AsSlice(), 8, loopOff)
+	let ptrLoopRaw = BuildFixed(ptrLoop)
+	let ptrLoopReader = t.AssertOk(Reader.FromBytes(ptrLoopRaw.AsSlice()))
+	match ptrLoopReader.LookupIsoCode("10.1.2.3") {
+		.Err(e) => t.Equal(e.kind, .PointerCycle)
+		.Ok(_) => t.Fail("expected PointerCycle during end-to-end LookupIsoCode")
+	}
+
+	// 6. FromBytesWithMaxBytes enforces buffer limit cleanly
+	match Reader.FromBytesWithMaxBytes(ptrLoopRaw.AsSlice(), ptrLoopRaw.Len() - 1) {
+		.Err(e) => t.Equal(e.kind, .IoError)
+		.Ok(_) => t.Fail("expected IoError when buffer exceeds maxBytes")
+	}
+	match Reader.FromBytesWithMaxBytes(ptrLoopRaw.AsSlice(), 0) {
+		.Err(e) => t.Equal(e.kind, .IoError)
+		.Ok(_) => t.Fail("expected IoError for non-positive maxBytes")
 	}
 }

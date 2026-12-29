@@ -100,24 +100,16 @@ fun ReadUintBE(data: Slice[U8], offset: I64, size: I64) -> U64 ! MmdbError {
 		return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: truncated integer value"))
 	}
 	if size == 8 {
-		// SAFETY: `offset <= data.Len() && data.Len() - offset >= 8` guarantees 8 valid bytes.
-		let raw = fixed (data) {
-			unsafe {
-				let p = data.AsPtr() as *U8
-				mem.ReadUnaligned[U64]((p + offset) as *U64)
-			}
+		match bits.ReadU64BE(data, offset) {
+			.Some(v) => return .Ok(v)
+			.None => return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: truncated integer value"))
 		}
-		return .Ok(bits.SwapBytes64(raw))
 	}
 	if size == 4 {
-		// SAFETY: `offset <= data.Len() && data.Len() - offset >= 4` guarantees 4 valid bytes.
-		let raw = fixed (data) {
-			unsafe {
-				let p = data.AsPtr() as *U8
-				mem.ReadUnaligned[U32]((p + offset) as *U32)
-			}
+		match bits.ReadU32BE(data, offset) {
+			.Some(v) => return .Ok(v as U64)
+			.None => return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: truncated integer value"))
 		}
-		return .Ok(bits.SwapBytes32(raw) as U64)
 	}
 	var out: U64 = 0u64
 	var i: I64 = 0
