@@ -1,7 +1,7 @@
 [package]
 name = "mmdb"
-version = "0.1.4"
-lin = ">=0.22.0-rc.1"
+version = "0.1.5"
+lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin MaxMind DB (.mmdb) GeoIP reader supporting 24/28/32-bit records, IPv4-in-IPv6 lookup, and bounded pointer decoding."
 description_zh = "纯 Lin MaxMind DB (.mmdb) GeoIP 解析器，支持 24/28/32 位记录、IPv6 树内 IPv4 查询及带防环/深度限制的指针解码。"
