@@ -8,7 +8,7 @@ Pure-Lin MaxMind DB (`.mmdb`) v2 GeoIP reader with zero external dependencies. R
 
 ```toml
 [dependencies]
-"lin-community/mmdb" = "0.1.4"
+"lin-community/mmdb" = "0.1.6"
 ```
 
 ```bash
@@ -59,11 +59,11 @@ if let .Some(val) = try reader.LookupRaw(ipBytes) {
 
 ## Benchmarks
 
-Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0-rc.1` (`lin bench . --samples 5 --time 200ms`):
+Measured on Apple Silicon (`aarch64-macos`) with `Lin 0.22.0` (`lin bench --opt speed --time 100ms --samples 3 .`):
 
-| Benchmark | `0.1.3` | `0.1.4` | Speedup | Alloc / Heap (`0.1.4`) |
+| Benchmark | `0.1.3` | `0.1.6` | Speedup | Alloc / Heap (`0.1.6`) |
 |---|---|---|---|---|
-| `BenchLookupIsoCode32Bit` | `2.5 us` (`1.5 KB / 11a`) | `749.7 ns` | **3.33x** | `16 B / 1a` (`96x` less heap, `11x` fewer allocs) |
+| `BenchLookupIsoCode32Bit` | `2.5 us` (`1.5 KB / 11a`) | `736.0 ns` | **3.40x** | `16 B / 1a` (`96x` less heap, `11x` fewer allocs) |
 | `BenchLookupRaw24Bit` | `2.3 us` (`1.5 KB / 11a`) | `2.0 us` | **1.15x** | `1.5 KB / 11a` (`0 unsafe` tree traversal) |
 
 ## License

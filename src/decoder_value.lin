@@ -1,0 +1,226 @@
+// Full MMDB data section value decoder (Map, Array, primitives, and BitCast floats).
+
+import core.mem
+
+fun DecodeInner(
+	data: Slice[U8],
+	startOffset: I64,
+	depth: I64,
+	var visited: Array[I64, 33],
+	var visitedLen: I64,
+) -> DecodeResult ! MmdbError {
+	if depth > MAX_DECODE_DEPTH || visitedLen >= 33 {
+		return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
+	}
+	let dataLen = data.Len()
+	if startOffset < 0 || startOffset >= dataLen {
+		return .Err(MmdbError.At(.OutOfBounds, startOffset, "mmdb: decode offset out of bounds"))
+	}
+	if HasOffsetArr(var visited, visitedLen, startOffset) {
+		return .Err(MmdbError.At(.PointerCycle, startOffset, "mmdb: pointer cycle detected"))
+	}
+	visited[visitedLen] = startOffset
+	visitedLen += 1
+	defer {
+		visitedLen -= 1
+	}
+
+	var offset = startOffset
+	let ctrl = data[offset]
+	offset += 1
+
+	var typeNum = ((ctrl >> 5u8) & 0x07u8) as I64
+	if typeNum == 1 {
+		let ptrRes = try ReadPointerTarget(data, offset, ctrl)
+		let target = ptrRes.value
+		let afterPtr = ptrRes.nextOffset
+		if target < 0 || target >= dataLen {
+			return .Err(MmdbError.At(.OutOfBounds, target, "mmdb: pointer target out of bounds"))
+		}
+		let res = try DecodeInner(data, target, depth + 1, var visited, var visitedLen)
+		return .Ok(DecodeResult{ value: res.value; nextOffset: afterPtr })
+	}
+
+	if typeNum == 0 {
+		let extByte = try ReadU8Checked(data, offset)
+		offset += 1
+		typeNum = 7 + extByte as I64
+	}
+
+	let sizeField = (ctrl & 0x1Fu8) as I64
+	let sizeRes = try ReadPayloadSize(data, offset, sizeField)
+	let size = sizeRes.value
+	offset = sizeRes.nextOffset
+
+	// Map (7)
+	if typeNum == 7 {
+		if depth >= MAX_DECODE_DEPTH {
+			return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
+		}
+		let remaining = dataLen - offset
+		if size < 0 || size > remaining / 2 {
+			return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: map size exceeds remaining bytes"))
+		}
+		let out: Map[String, MmdbValue] = [:]
+		var i: I64 = 0
+		for i < size {
+			// Fast path for direct non-pointer short UTF-8 map keys (avoids recursive DecodeInner + enum wrap).
+			var keyStr = ""
+			if offset < dataLen {
+				let kCtrl = data[offset]
+				if ((kCtrl >> 5u8) & 0x07u8) == 2u8 && (kCtrl & 0x1Fu8) < 29u8 {
+					let kLen = (kCtrl & 0x1Fu8) as I64
+					let kStart = offset + 1
+					if kLen <= dataLen - kStart {
+						keyStr = String.FromBytes(data[kStart..kStart + kLen])
+						offset = kStart + kLen
+					} else {
+						return .Err(MmdbError.At(.TruncatedData, kStart, "mmdb: payload exceeds remaining bytes"))
+					}
+				} else {
+					let keyRes = try DecodeInner(data, offset, depth + 1, var visited, var visitedLen)
+					offset = keyRes.nextOffset
+					keyStr = match keyRes.value {
+						.Utf8(s) => s
+						_ => return .Err(MmdbError.At(.InvalidDataType, offset, "mmdb: map key must be utf8 string"))
+					}
+				}
+			} else {
+				return .Err(MmdbError.At(.OutOfBounds, offset, "mmdb: decode offset out of bounds"))
+			}
+			let valRes = try DecodeInner(data, offset, depth + 1, var visited, var visitedLen)
+			offset = valRes.nextOffset
+			out.Set(keyStr, valRes.value)
+			i += 1
+		}
+		return .Ok(DecodeResult{ value: MmdbValue.Map(out); nextOffset: offset })
+	}
+
+	// Array (11)
+	if typeNum == 11 {
+		if depth >= MAX_DECODE_DEPTH {
+			return .Err(MmdbError.At(.MaxDepthExceeded, startOffset, "mmdb: max decode depth exceeded"))
+		}
+		let remaining = dataLen - offset
+		if size < 0 || size > remaining {
+			return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: array size exceeds remaining bytes"))
+		}
+		let out = List[MmdbValue].WithCapacity(size)
+		var i: I64 = 0
+		for i < size {
+			let elemRes = try DecodeInner(data, offset, depth + 1, var visited, var visitedLen)
+			offset = elemRes.nextOffset
+			out.Push(elemRes.value)
+			i += 1
+		}
+		return .Ok(DecodeResult{ value: MmdbValue.Array(out); nextOffset: offset })
+	}
+
+	// Bool (14) — payload size encodes boolean value directly, no trailing bytes.
+	if typeNum == 14 {
+		if size == 0 {
+			return .Ok(DecodeResult{ value: MmdbValue.Bool(false); nextOffset: offset })
+		}
+		if size == 1 {
+			return .Ok(DecodeResult{ value: MmdbValue.Bool(true); nextOffset: offset })
+		}
+		return .Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: invalid boolean payload size"))
+	}
+
+	if size < 0 || size > dataLen - offset {
+		return .Err(MmdbError.At(.TruncatedData, offset, "mmdb: payload exceeds remaining bytes"))
+	}
+
+	// Utf8 (2)
+	if typeNum == 2 {
+		let s = String.FromBytes(data[offset..offset + size])
+		return .Ok(DecodeResult{ value: MmdbValue.Utf8(s); nextOffset: offset + size })
+	}
+
+	// Double / F64 (3)
+	if typeNum == 3 {
+		if size != 8 {
+			return .Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: double must be 8 bytes"))
+		}
+		let bits = try ReadUintBE(data, offset, 8)
+		// SAFETY: BitCast between same-width primitive value types (U64 -> F64) is always well-defined.
+		let v = unsafe { mem.BitCast[F64, U64](bits) }
+		return .Ok(DecodeResult{ value: MmdbValue.F64(v); nextOffset: offset + 8 })
+	}
+
+	// Bytes (4)
+	if typeNum == 4 {
+		let b = try CopyBytesChecked(data, offset, size)
+		return .Ok(DecodeResult{ value: MmdbValue.Bytes(b); nextOffset: offset + size })
+	}
+
+	// U16 (5)
+	if typeNum == 5 {
+		if size > 2 {
+			return .Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: uint16 exceeds 2 bytes"))
+		}
+		let v = try ReadUintBE(data, offset, size)
+		return .Ok(DecodeResult{ value: MmdbValue.U16(v as U16); nextOffset: offset + size })
+	}
+
+	// U32 (6)
+	if typeNum == 6 {
+		if size > 4 {
+			return .Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: uint32 exceeds 4 bytes"))
+		}
+		let v = try ReadUintBE(data, offset, size)
+		return .Ok(DecodeResult{ value: MmdbValue.U32(v as U32); nextOffset: offset + size })
+	}
+
+	// I32 (8)
+	if typeNum == 8 {
+		if size > 4 {
+			return .Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: int32 exceeds 4 bytes"))
+		}
+		let v = try ReadUintBE(data, offset, size)
+		return .Ok(DecodeResult{ value: MmdbValue.I32(v as U32 as I32); nextOffset: offset + size })
+	}
+
+	// U64 (9)
+	if typeNum == 9 {
+		if size > 8 {
+			return .Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: uint64 exceeds 8 bytes"))
+		}
+		let v = try ReadUintBE(data, offset, size)
+		return .Ok(DecodeResult{ value: MmdbValue.U64(v); nextOffset: offset + size })
+	}
+
+	// U128 (10)
+	if typeNum == 10 {
+		if size > 16 {
+			return .Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: uint128 exceeds 16 bytes"))
+		}
+		let loLen = if size > 8 { 8 } else { size }
+		let hiLen = size - loLen
+		let hi = try ReadUintBE(data, offset, hiLen)
+		let lo = try ReadUintBE(data, offset + hiLen, loLen)
+		return .Ok(DecodeResult{ value: MmdbValue.U128(hi, lo); nextOffset: offset + size })
+	}
+
+	// Float / F32 (15)
+	if typeNum == 15 {
+		if size != 4 {
+			return .Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: float must be 4 bytes"))
+		}
+		let bits = try ReadUintBE(data, offset, 4)
+		// SAFETY: BitCast between same-width primitive value types (U32 -> F32) is always well-defined.
+		let v = unsafe { mem.BitCast[F32, U32](bits as U32) }
+		return .Ok(DecodeResult{ value: MmdbValue.F32(v); nextOffset: offset + 4 })
+	}
+
+	.Err(MmdbError.At(.InvalidDataType, startOffset, "mmdb: unsupported data type ${typeNum}"))
+}
+
+/// Decodes a single MMDB value starting at `offset` within `data`.
+///
+/// Enforces pointer cycle detection and a maximum nesting/pointer depth of `MAX_DECODE_DEPTH` (32).
+pub fun DecodeValue(data: Slice[U8], offset: I64) -> DecodeResult ! MmdbError {
+	var visited = Array[I64, 33].Zero()
+	var visitedLen: I64 = 0
+	DecodeInner(data, offset, 0, var visited, var visitedLen)
+}

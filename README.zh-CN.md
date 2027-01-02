@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-"lin-community/mmdb" = "0.1.4"
+"lin-community/mmdb" = "0.1.6"
 ```
 
 ```bash
@@ -59,11 +59,11 @@ if let .Some(val) = try reader.LookupRaw(ipBytes) {
 
 ## 性能基准
 
-在 Apple Silicon (`aarch64-macos`) 上使用 `Lin 0.22.0-rc.1`（`lin bench . --samples 5 --time 200ms`）实测结果：
+在 Apple Silicon (`aarch64-macos`) 上使用 `Lin 0.22.0`（`lin bench --opt speed --time 100ms --samples 3 .`）实测结果：
 
-| 基准项 | `0.1.3` | `0.1.4` | 加速比 | 内存 / 分配（`0.1.4`） |
+| 基准项 | `0.1.3` | `0.1.6` | 加速比 | 内存 / 分配（`0.1.6`） |
 |---|---|---|---|---|
-| `BenchLookupIsoCode32Bit` | `2.5 us`（`1.5 KB / 11a`） | `749.7 ns` | **3.33x** | `16 B / 1a`（堆占用降低 `96x`，分配次数减少 `11x`） |
+| `BenchLookupIsoCode32Bit` | `2.5 us`（`1.5 KB / 11a`） | `736.0 ns` | **3.40x** | `16 B / 1a`（堆占用降低 `96x`，分配次数减少 `11x`） |
 | `BenchLookupRaw24Bit` | `2.3 us`（`1.5 KB / 11a`） | `2.0 us` | **1.15x** | `1.5 KB / 11a`（搜索树遍历零 `unsafe`） |
 
 ## 许可证
